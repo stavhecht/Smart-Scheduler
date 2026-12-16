@@ -13,7 +13,7 @@ from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import ClientError
 from fastapi import HTTPException
 
-from src.common.dynamo import get_db
+from src.common.dynamo import _to_dynamo, get_db
 from src.database import models
 
 
@@ -72,15 +72,25 @@ class UserRepository:
     def get_profile_raw(self, user_id: str) -> Optional[dict]:
         return self._db.get(f"USER#{user_id}", "PROFILE")
 
+    # userId, email and createdAt are identity — never user-editable.
+    EDITABLE_PROFILE_FIELDS = {
+        "displayName", "bio", "role", "department", "skills", "statusMessage",
+        "timezone", "workingHours", "workingDays", "lunchBreak",
+        "notificationPrefs", "showFairnessScore",
+    }
+
     def update_profile(self, user_id: str, updates: dict) -> Optional[models.UserProfile]:
+        """Raises ValueError (pydantic ValidationError) before saving anything invalid."""
         data = self._db.get(f"USER#{user_id}", "PROFILE")
         if not data:
             return None
         for k, v in updates.items():
-            if k in models.UserProfile.model_fields and v is not None:
+            if k in self.EDITABLE_PROFILE_FIELDS and v is not None:
                 data[k] = v
-        self._db.put(f"USER#{user_id}", "PROFILE", data)
-        return models.UserProfile(**data)
+        profile = models.UserProfile(**data)
+        # Save the validated (type-coerced) values, keeping any extra stored keys.
+        self._db.put(f"USER#{user_id}", "PROFILE", {**data, **profile.model_dump(mode="json")})
+        return profile
 
     def get_fairness(self, user_id: str) -> Optional[models.FairnessState]:
         data = self._db.get(f"USER#{user_id}", "FAIRNESS")
@@ -102,19 +112,22 @@ class UserRepository:
         self,
         user_id: str,
         personal_impact: float,
-        breakdown: Optional[dict] = None,
-    ) -> None:
-        """Update one participant's fairness using their personal impact value."""
+    ) -> Optional[int]:
+        """Update one participant's fairness using their personal impact value.
+
+        Returns the balance delta applied (0 for pinned mock users), or None if
+        nothing was written — callers record it so it can be refunded exactly.
+        """
         from src.core.fairness import engine
         if self._fairness_is_pinned(user_id):
-            return
+            return 0
         try:
             fairness = self.get_fairness(user_id)
             if not fairness:
                 self.ensure_profile(user_id, "", user_id[:8])
                 fairness = self.get_fairness(user_id)
             if not fairness:
-                return
+                return None
             now = datetime.now().isoformat()
             raw = self._maybe_reset_weekly(fairness.model_dump(mode="json"))
             updated = engine.update_score_after_booking(
@@ -125,56 +138,42 @@ class UserRepository:
                 },
                 personal_impact,
             )
-            metrics = updated["meetingLoadMetrics"]
-            delta = engine._impact_to_balance_delta(personal_impact)
-            if breakdown is not None:
-                breakdown = dict(breakdown)
-                breakdown["delta"] = delta
-            else:
-                breakdown = {"delta": delta}
-            metrics["last_booking_breakdown"] = breakdown
             self._db.put(f"USER#{user_id}", "FAIRNESS", {
                 "userId": user_id,
                 **updated,
-                "meetingLoadMetrics": metrics,
                 "inconvenientMeetingsCount": (
                     fairness.inconvenientMeetingsCount + updated["inconvenientMeetingsCount"]
                 ),
                 "lastWeekReset":   raw.get("lastWeekReset", now),
                 "lastUpdatedAt":   now,
             })
+            return engine._impact_to_balance_delta(personal_impact)
         except Exception as exc:
             logger.warning(f"[fairness_update] failed for {user_id}: {exc}")
+            return None
 
-    def reverse_fairness_for_single(self, user_id: str) -> None:
-        """Undo the last booking's fairness delta for one user."""
+    def reverse_fairness_delta(self, user_id: str, delta: int) -> None:
+        """Refund a balance delta that update_fairness_for_single applied for one booking."""
         from src.core.fairness import engine
-        if self._fairness_is_pinned(user_id):
+        if delta == 0 or self._fairness_is_pinned(user_id):
             return
         try:
             fairness = self.get_fairness(user_id)
             if not fairness:
                 return
-            breakdown = (fairness.meetingLoadMetrics or {}).get("last_booking_breakdown")
-            if not breakdown:
-                return
-            delta = int(breakdown.get("delta", 0))
-            if delta == 0:
-                return
             now = datetime.now().isoformat()
             raw = self._maybe_reset_weekly(fairness.model_dump(mode="json"))
             metrics = dict(raw["meetingLoadMetrics"])
-            balance = float(metrics.get("fairness_balance", 0.0))
-            balance = max(-50.0, min(50.0, balance - delta))
+            balance = engine.decayed_balance(metrics, raw.get("lastUpdatedAt")) - delta
+            balance = max(-50.0, min(50.0, balance))
             was_inconvenient = delta > 0
             metrics.update({
                 "fairness_balance": round(balance, 1),
                 "meetings_this_week": max(0, int(metrics.get("meetings_this_week", 1)) - 1),
                 "inconvenient_count": max(0, int(metrics.get("inconvenient_count", 0)) - (1 if was_inconvenient else 0)),
                 "convenient_count": max(0, int(metrics.get("convenient_count", 0)) - (0 if was_inconvenient else 1)),
-                "last_booking_breakdown": None,
             })
-            new_score = engine.calculate_user_score(metrics, raw.get("lastUpdatedAt"))
+            new_score = engine.calculate_user_score(metrics)
             self._db.put(f"USER#{user_id}", "FAIRNESS", {
                 "userId": user_id,
                 "fairnessScore": new_score,
@@ -290,7 +289,42 @@ class MeetingRepository:
         return self._db.get(f"MEET#{request_id}", "META")
 
     def update_meta(self, request_id: str, data: dict) -> None:
-        self._db.put(f"MEET#{request_id}", "META", data)
+        """Versioned full write: raises 409 if the meeting changed since `data` was read,
+        so two people answering at once can't silently erase each other's change.
+        Bumps data["version"] in place, so the same dict can be written again."""
+        version = int(data.get("version") or 0)
+        data["version"] = version + 1
+        try:
+            self._db.put(
+                f"MEET#{request_id}", "META", data,
+                ConditionExpression="attribute_not_exists(#ver) OR #ver = :ver",
+                ExpressionAttributeNames={"#ver": "version"},
+                ExpressionAttributeValues={":ver": version},
+            )
+        except ClientError as e:
+            data["version"] = version
+            if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                raise HTTPException(
+                    status_code=409,
+                    detail="This meeting was just changed by someone else — please refresh and try again",
+                )
+            raise
+
+    def set_fields(self, request_id: str, fields: dict) -> int:
+        """Update only `fields` on an existing meeting (no full overwrite) and bump its
+        version so a stale full write can't erase them. Returns the new version."""
+        names = {f"#f{i}": k for i, k in enumerate(fields)}
+        values = {f":v{i}": v for i, v in enumerate(fields.values())}
+        sets = ", ".join(f"#f{i} = :v{i}" for i in range(len(fields)))
+        resp = self._db.table.update_item(
+            Key={"PK": f"MEET#{request_id}", "SK": "META"},
+            UpdateExpression=f"SET {sets}, #ver = if_not_exists(#ver, :zero) + :one",
+            ConditionExpression="attribute_exists(PK)",
+            ExpressionAttributeNames={**names, "#ver": "version"},
+            ExpressionAttributeValues=_to_dynamo({**values, ":zero": 0, ":one": 1}),
+            ReturnValues="UPDATED_NEW",
+        )
+        return int(resp["Attributes"]["version"])
 
     def create_record(
         self, req_data: models.MeetingCreateSchema, creator_id: str
@@ -353,50 +387,6 @@ class MeetingRepository:
             for s in slots:
                 batch.delete_item(Key={"PK": s["PK"], "SK": s["SK"]})
 
-    def confirm_slot(
-        self, request_id: str, slot_start_iso: str, new_status: str = "confirmed"
-    ) -> None:
-        """Conditional write — raises HTTP 409 if slot already booked.
-
-        `new_status` is normally `awaiting` (the invitees still have to accept);
-        it is `confirmed` only when there is nobody left to wait on.
-        """
-        try:
-            self._db.table.update_item(
-                Key={"PK": f"MEET#{request_id}", "SK": "META"},
-                UpdateExpression="SET #st = :booked, selectedSlotStart = :slot, updatedAt = :now",
-                ConditionExpression="attribute_not_exists(selectedSlotStart) OR #st = :pending",
-                ExpressionAttributeNames={"#st": "status"},
-                ExpressionAttributeValues={
-                    ":booked": new_status,
-                    ":slot": slot_start_iso,
-                    ":now": datetime.now().isoformat(),
-                    ":pending": "pending",
-                },
-            )
-        except ClientError as e:
-            if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
-                raise HTTPException(
-                    status_code=409,
-                    detail="This slot was just taken by someone else — please refresh and choose another",
-                )
-            raise
-
-    def cancel(self, request_id: str, cancelled_by: str) -> Optional[dict]:
-        meeting = self.get_meta(request_id)
-        if not meeting:
-            return None
-        now = datetime.now().isoformat()
-        meeting.update({
-            "status": "cancelled",
-            "cancelledAt": now,
-            "cancelledBy": cancelled_by,
-            "updatedAt": now,
-        })
-        self.update_meta(request_id, meeting)
-        self.log_activity(request_id, "cancelled", cancelled_by)
-        return meeting
-
     def edit(
         self,
         request_id: str,
@@ -447,34 +437,13 @@ class MeetingRepository:
         meeting_ids = {item.get("meetingId") for item in part_items if item.get("meetingId")}
 
         meetings: List[models.MeetingRequest] = []
-        fetched_ids: set = set()
-
         for mid in meeting_ids:
             item = self._db.get(f"MEET#{mid}", "META")
             if item:
                 try:
                     meetings.append(models.MeetingRequest(**item))
-                    fetched_ids.add(mid)
                 except Exception as exc:
                     print(f"[repository] Failed to parse meeting {mid}: {exc}")
-
-        # Legacy fallback scan for meetings without participation index records
-        legacy = self._db.scan(
-            FilterExpression=(
-                Attr("PK").begins_with("MEET#")
-                & Attr("SK").eq("META")
-                & (Attr("creatorUserId").eq(user_id) | Attr("participantUserIds").contains(user_id))
-            )
-        )
-        for item in legacy:
-            mid = item.get("requestId", "")
-            if mid and mid not in fetched_ids:
-                try:
-                    m = models.MeetingRequest(**item)
-                    meetings.append(m)
-                    self._write_participation_records(m)
-                except Exception as exc:
-                    print(f"[repository] Failed to parse legacy meeting {item.get('PK')}: {exc}")
 
         meetings.sort(key=lambda x: x.createdAt, reverse=True)
         return meetings
@@ -516,10 +485,6 @@ class CalendarRepository:
                 else {"connected": False, "email": ""}
             )
         }
-
-    def get_ics_url(self, user_id: str) -> str:
-        profile = self._db.get(f"USER#{user_id}", "PROFILE")
-        return (profile or {}).get("icsUrl", "")
 
     def save_oauth_state(self, user_id: str, provider: str, state: str) -> None:
         self._db.put(f"USER#{user_id}", f"OAUTH_STATE#{state}", {

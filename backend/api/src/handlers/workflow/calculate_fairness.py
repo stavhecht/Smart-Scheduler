@@ -1,5 +1,5 @@
 """
-SFN State: CalculateFairnessScores
+Pipeline step: CalculateFairnessScores
 
 Produces the heuristic baseline score + fairnessImpact for every candidate
 slot. AI scoring runs later inline (see `_scheduling._run_ai_inline`) and

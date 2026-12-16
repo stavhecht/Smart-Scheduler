@@ -1,12 +1,11 @@
 """
-SFN State: FetchParticipantData
+Pipeline step: FetchParticipantData
 
 Input:  request_id, creator_id, participant_ids, date_range_start,
         date_range_end, duration_minutes, tz_offset_hours
 Output: adds participant_states, participant_profiles
 
-Retry / error handling is declared in the Step Functions state machine
-definition — no try/except needed here.
+Errors propagate to the caller (_scheduling.run_local_steps callers).
 """
 import logging
 

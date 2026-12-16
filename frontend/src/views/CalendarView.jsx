@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
-import { apiGet, apiRegisterCalendarWatch, apiCheckCalendarSync } from '../apiClient';
+import { apiProxy, apiRegisterCalendarWatch, apiCheckCalendarSync } from '../apiClient';
 import { useToast } from '../context/ToastContext.jsx';
 import { Ico } from '../ui/Primitives.jsx';
 import { fmtTime, fmtDuration, meetingCode, statusLabel } from '../lib/meetings';
@@ -32,8 +32,6 @@ export default function CalendarView({
   const tokenErrorShown = useRef(false);
 
   const googleConnected = calendarStatus?.google?.connected;
-  const icsConnected = calendarStatus?.ics?.connected;
-  const anyConnected = googleConnected || icsConnected;
 
   useEffect(() => { offsetRef.current = offset; }, [offset]);
   useEffect(() => { setOffset(0); }, [mode]);
@@ -71,9 +69,7 @@ export default function CalendarView({
     const last = new Date(first);
     last.setDate(first.getDate() + (mode === 'day' ? 1 : 7));
     try {
-      const data = await apiGet(
-        `/api/calendar/events?timeMin=${encodeURIComponent(first.toISOString())}&timeMax=${encodeURIComponent(last.toISOString())}`,
-      );
+      const data = await apiProxy('calendar_events', { timeMin: first.toISOString(), timeMax: last.toISOString() });
       setExtEvents(Array.isArray(data) ? data : []);
     } catch {
       setExtEvents([]);
@@ -88,7 +84,7 @@ export default function CalendarView({
      notifications live, poll the cheap change token and only re-fetch when it
      moves; otherwise fall back to an unconditional 60s refresh. */
   useEffect(() => {
-    if (!anyConnected) { setExtEvents([]); return; }
+    if (!googleConnected) { setExtEvents([]); return; }
     fetchExternal(offset);
 
     if (webhookActive) {
@@ -110,17 +106,17 @@ export default function CalendarView({
     const id = setInterval(() => fetchExternal(offsetRef.current), 60_000);
     return () => clearInterval(id);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [offset, mode, anyConnected, webhookActive]);
+  }, [offset, mode, googleConnected, webhookActive]);
 
   useEffect(() => {
-    if (!anyConnected) return;
+    if (!googleConnected) return;
     const onVisible = () => {
       if (document.visibilityState === 'visible') fetchExternal(offsetRef.current);
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [anyConnected]);
+  }, [googleConnected]);
 
   useEffect(() => { tokenErrorShown.current = false; }, [googleConnected]);
 
@@ -201,7 +197,7 @@ export default function CalendarView({
           startH: s,
           endH: e <= s ? HOUR_END : e,
           title: ev.summary || 'Busy',
-          meta: ev.source === 'ics' ? 'Outlook' : 'Google',
+          meta: 'Google',
           location: ev.location || '',
           link: ev.htmlLink || '',
         };
@@ -265,7 +261,7 @@ export default function CalendarView({
         </div>
       </div>
 
-      {!anyConnected && (
+      {!googleConnected && (
         <div className="callout sig click" style={{ marginTop: 22 }} onClick={onConnectCalendar}>
           <div className="eyebrow">Showing Smart Scheduler only</div>
           <p>

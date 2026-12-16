@@ -1,27 +1,18 @@
 """
-SFN router — called by main.handler when the Lambda event contains sfn_action.
-Each Step Functions state sends: {"sfn_action": "<action>", "payload": {<state>}}
+Async-job router — called by main.handler when the Lambda event contains
+sfn_action. Used by the off-critical-path AI scoring self-invoke
+(_scheduling._dispatch_ai_async): {"sfn_action": "run_ai_scoring", "payload": {...}}
 """
-from src.handlers.workflow import (
-    calculate_fairness,
-    fetch_participants,
-    generate_slots,
-    store_results,
-)
 
 
 def _run_ai_scoring(payload):
-    # Lazy import so the SFN workflow steps don't pull in the scheduling/AI stack.
+    # Lazy import so cold starts for API traffic don't pull in the AI stack twice.
     from src.handlers.api._scheduling import run_ai_scoring_job
     return run_ai_scoring_job(payload)
 
 
 _ACTION_MAP = {
-    "fetch_participants":  fetch_participants.handler,
-    "generate_slots":      generate_slots.handler,
-    "calculate_fairness":  calculate_fairness.handler,
-    "store_results":       store_results.handler,
-    "run_ai_scoring":      _run_ai_scoring,
+    "run_ai_scoring": _run_ai_scoring,
 }
 
 

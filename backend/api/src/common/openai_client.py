@@ -1,7 +1,7 @@
 """
-Minimal OpenAI client — natural-language meeting parser only.
+Minimal Gemini client (via Gemini's OpenAI-compatible chat endpoint) — natural-language meeting parser only.
 
-Uses stdlib urllib to avoid bundling the openai SDK in the Lambda zip.
+Uses stdlib urllib so no SDK is bundled in the Lambda zip. ai_fairness also reuses `_post`.
 AI fairness scoring lives in src/core/ai_fairness.py; this module only handles
 the meeting-intent NL parser (used by handle_parse_meeting_nl) and exports a
 couple of helpers (`_norm_iso`, `_redact_events`) that ai_fairness reuses.
@@ -18,8 +18,8 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-OPENAI_URL = "https://api.openai.com/v1/chat/completions"
-MODEL = "gpt-4.1-nano"
+OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+MODEL = os.environ.get("AI_PARSER_MODEL", "gemini-3.5-flash-lite")
 REQUEST_TIMEOUT_SECONDS = 15.0
 TEMPERATURE = 0.3
 MAX_EVENTS_PER_PARTICIPANT = 25   # Default cap used by _redact_events
@@ -77,7 +77,7 @@ def _redact_events(
     return out
 
 
-def _post(api_key: str, body: Dict[str, Any]) -> Dict[str, Any]:
+def _post(api_key: str, body: Dict[str, Any], timeout: float = REQUEST_TIMEOUT_SECONDS) -> Dict[str, Any]:
     req = urllib.request.Request(
         OPENAI_URL,
         data=json.dumps(body).encode("utf-8"),
@@ -87,7 +87,7 @@ def _post(api_key: str, body: Dict[str, Any]) -> Dict[str, Any]:
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -97,9 +97,9 @@ def _post(api_key: str, body: Dict[str, Any]) -> Dict[str, Any]:
 
 def parse_meeting_intent(text: str, today_iso: str, known_users: List[Dict[str, str]]) -> Dict[str, Any]:
     """Parse a free-text meeting request into structured fields."""
-    api_key = os.environ.get("OPENAI_API_KEY")
+    api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
-        raise OpenAIScoreError("OPENAI_API_KEY not set")
+        raise OpenAIScoreError("GEMINI_API_KEY not set")
     if not text or not text.strip():
         raise OpenAIScoreError("empty text")
 
@@ -151,7 +151,7 @@ def parse_meeting_intent(text: str, today_iso: str, known_users: List[Dict[str, 
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": json.dumps({"request": text, "contacts": user_hints})},
         ],
-        "max_completion_tokens": 600,
+        "max_tokens": 600,
         "temperature": TEMPERATURE,
         "response_format": {"type": "json_object"},
     }

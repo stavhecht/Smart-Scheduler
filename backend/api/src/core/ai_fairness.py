@@ -1,7 +1,7 @@
 """
 AI-powered fairness scoring — primary scorer.
 
-This module wraps an OpenAI gpt-4.1-mini agent that takes:
+This module wraps a Gemini (gemini-3.5-flash-lite) agent that takes:
   - heuristic candidate slots (used only as a sanity-check reference)
   - each participant's historical fairness scores + load metrics
   - each participant's Google Calendar events for the meeting horizon
@@ -11,11 +11,11 @@ best slot with a rationale, and suggests concrete calendar-event changes that
 would unlock even better options.
 
 The AI's score is the score the user sees. The heuristic score is only used
-as a fallback if the AI call fails (OpenAI down, no API key, parse error).
+as a fallback if the AI call fails (Gemini down, no API key, parse error).
 
-Runtime model: gpt-4.1-mini (cheap, fast, JSON-mode output). Override via the
-AI_FAIRNESS_MODEL env var. Only gpt-4.1-mini and gpt-4.1-nano are validated
-against this project's OpenAI access.
+Runtime model: gemini-3.5-flash-lite (cheap, fast, JSON-mode output), called through
+Gemini's OpenAI-compatible endpoint. Override via the AI_FAIRNESS_MODEL env var;
+gemini-3.5-flash is 12s+ even at minimal reasoning — too slow for the 30s Lambda.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
-from src.common.openai_client import _norm_iso, _redact_events
+from src.common.openai_client import _norm_iso, _post, _redact_events
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ MAX_PARTICIPANTS_FOR_AI = 25
 MAX_EVENTS_PER_PARTICIPANT = 40
 MAX_HISTORY_ENTRIES = 20
 
-MODEL_ID = os.environ.get("AI_FAIRNESS_MODEL", "gpt-4.1-mini")
+MODEL_ID = os.environ.get("AI_FAIRNESS_MODEL", "gemini-3.5-flash-lite")
 
 
 # ---------------------------------------------------------------------------
@@ -104,7 +104,7 @@ def _build_user_prompt(
 
 
 # ---------------------------------------------------------------------------
-# OpenAI invocation
+# Gemini invocation
 # ---------------------------------------------------------------------------
 
 def _call_openai(user_prompt: str) -> Optional[dict]:
@@ -113,33 +113,26 @@ def _call_openai(user_prompt: str) -> Optional[dict]:
     Returns the parsed JSON dict on success, or None on any failure — caller
     falls back to heuristic scores so the meeting flow never breaks.
     """
-    api_key = os.environ.get("OPENAI_API_KEY", "")
+    api_key = os.environ.get("GEMINI_API_KEY", "")
     if not api_key:
-        logger.error("[ai_fairness] OPENAI_API_KEY not set — AI scoring disabled")
+        logger.error("[ai_fairness] GEMINI_API_KEY not set — AI scoring disabled")
         return None
 
     try:
-        from openai import OpenAI
-    except ImportError:
-        logger.error("[ai_fairness] openai package not installed — AI scoring disabled")
-        return None
-
-    try:
-        client = OpenAI(api_key=api_key)
-        resp = client.chat.completions.create(
-            model=MODEL_ID,
-            response_format={"type": "json_object"},
-            temperature=0.2,
-            max_tokens=2000,
-            messages=[
+        resp = _post(api_key, {
+            "model": MODEL_ID,
+            "response_format": {"type": "json_object"},
+            "temperature": 0.2,
+            "max_tokens": 2000,
+            "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
-        )
-        content = resp.choices[0].message.content or ""
+        }, timeout=20.0)  # Lambda timeout is 30s and the SFN workflow runs first
+        content = resp["choices"][0]["message"]["content"] or ""
         return json.loads(content)
     except Exception as exc:
-        logger.error(f"[ai_fairness] OpenAI call failed (model={MODEL_ID}): {exc}", exc_info=True)
+        logger.error(f"[ai_fairness] Gemini call failed (model={MODEL_ID}): {exc}", exc_info=True)
         return None
 
 

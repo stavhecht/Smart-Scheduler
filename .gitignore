@@ -37,3 +37,6 @@ response*.json
 
 .DS_Store
 
+
+# Vite dependency cache
+.vite/

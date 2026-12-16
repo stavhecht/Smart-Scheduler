@@ -1,13 +1,13 @@
 """
-Scheduling orchestration: tries Step Functions first, falls back to calling
-the workflow step handlers in-process. Shared by handle_create_meeting and
-handle_reschedule.
+Scheduling orchestration: runs the slot pipeline (the workflow/ step
+handlers) in-process. Shared by create, edit, reschedule and the
+all-declined reshuffle.
 
-After the sync slot-generation pipeline completes, AI fairness scoring runs
-SYNCHRONOUSLY (inline). The AI's per-slot scores replace the heuristic scores
-in DynamoDB; the heuristic scores are kept as a fallback when AI fails. The
-AI verdict (best slot, reason, calendar suggestions) is stored in the meeting
-META so the frontend gets everything in one round trip.
+After the slots are stored, AI fairness scoring runs off the critical path:
+an async self-invoke in Lambda, inline locally. The AI's per-slot scores
+replace the heuristic scores in DynamoDB; the heuristic scores stay when AI
+fails. The AI verdict (best slot, reason, calendar suggestions) is written to
+the meeting META's ai* fields; the frontend polls until they appear.
 """
 from __future__ import annotations
 
@@ -34,74 +34,9 @@ class _DecimalEncoder(json.JSONEncoder):
             return int(o) if o % 1 == 0 else float(o)
         return super().default(o)
 
-_sfn_client = None
 _meeting_repo = MeetingRepository()
 _user_repo = UserRepository()
 _ai_repo = AIFairnessRepository()
-
-
-def _get_sfn_client():
-    global _sfn_client
-    if _sfn_client is None:
-        _sfn_client = boto3.client("stepfunctions")
-    return _sfn_client
-
-
-def _get_state_machine_arn() -> str:
-    region = os.environ.get("AWS_REGION", "us-east-1")
-    account_id = os.environ.get("AWS_ACCOUNT_ID", "")
-    if not account_id:
-        account_id = boto3.client("sts").get_caller_identity()["Account"]
-    return f"arn:aws:states:{region}:{account_id}:stateMachine:SmartSchedulerWorkflow"
-
-
-# Wait budget for a Step Functions execution. The state machine is STANDARD
-# type, which has no StartSyncExecution, so we start the execution and poll
-# DescribeExecution. The cap keeps us inside the Lambda's 30s timeout with room
-# left to build the response; running out sends the caller to the local
-# fallback, which produces the same slots in-process.
-_SFN_MAX_WAIT_SECONDS = 20.0
-_SFN_POLL_INITIAL = 0.4
-_SFN_POLL_MAX = 1.5
-
-
-class _SfnTimeout(Exception):
-    """Raised when a STANDARD execution is still RUNNING at the wait budget."""
-
-
-def _start_and_wait(request_id: str, sfn_input: dict) -> None:
-    """Starts SmartSchedulerWorkflow and blocks until it leaves RUNNING.
-
-    Raises on a failed execution or when the wait budget runs out, so the
-    caller falls back to running the steps in-process.
-    """
-    sfn = _get_sfn_client()
-    # STANDARD enforces unique execution names for 90 days, so the request id
-    # on its own is not a safe name if the same meeting is ever retried.
-    resp = sfn.start_execution(
-        stateMachineArn=_get_state_machine_arn(),
-        name=f"schedule-{request_id}-{int(time.time() * 1000)}",
-        input=json.dumps(sfn_input, cls=_DecimalEncoder),
-    )
-    execution_arn = resp["executionArn"]
-
-    deadline = time.monotonic() + _SFN_MAX_WAIT_SECONDS
-    delay = _SFN_POLL_INITIAL
-    while True:
-        desc = sfn.describe_execution(executionArn=execution_arn)
-        status = desc["status"]
-        if status == "SUCCEEDED":
-            return
-        if status != "RUNNING":
-            detail = desc.get("error") or desc.get("cause") or ""
-            raise Exception(f"Workflow {status}: {detail}".strip())
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise _SfnTimeout(
-                f"still RUNNING after {_SFN_MAX_WAIT_SECONDS}s ({execution_arn})"
-            )
-        time.sleep(min(delay, remaining))
-        delay = min(delay * 1.5, _SFN_POLL_MAX)
 
 
 _lambda_client = None
@@ -189,7 +124,7 @@ def build_participants_context(
 def _run_ai_inline(request_id: str, sfn_input: dict) -> Optional[dict]:
     """
     Runs AI fairness scoring synchronously right after the heuristic SFN.
-    Reads the stored slots, calls OpenAI, updates each slot's score +
+    Reads the stored slots, calls Gemini, updates each slot's score +
     explanation in DynamoDB, and writes the meeting-level AI verdict to the
     top-level ai* fields on meeting META.
 
@@ -255,7 +190,7 @@ def _run_ai_inline(request_id: str, sfn_input: dict) -> Optional[dict]:
         ai_latency_ms = int((time.time() - t0) * 1000)
 
         # Update each slot's primary score + explanation with the AI verdict.
-        # On a heuristic_fallback (no key / OpenAI error) the scores are the
+        # On a heuristic_fallback (no key / Gemini error) the scores are the
         # engine's, so aiScored must stay False — the UI badge reflects it.
         was_ai_scored = ai_result.get("method") == "ai"
         ai_by_start = {str(entry.get("startIso")): entry for entry in ai_result.get("slot_scores", [])}
@@ -299,10 +234,9 @@ def _run_ai_inline(request_id: str, sfn_input: dict) -> Optional[dict]:
             "aiParticipantCount": len(participants_context),
         }
 
-        meeting = _meeting_repo.get_meta(request_id)
-        if meeting:
-            meeting.update(meeting_ai_fields)
-            _meeting_repo.update_meta(request_id, meeting)
+        # Write only the ai* fields — a full rewrite here could undo a booking or
+        # an accept that landed while Gemini was thinking.
+        _meeting_repo.set_fields(request_id, meeting_ai_fields)
 
         # Feed the per-participant fairness trend so future AI calls have context
         if ai_result.get("method") == "ai":
@@ -358,31 +292,15 @@ def run_or_schedule(
     meeting_data: models.MeetingCreateSchema, user_id: str
 ) -> dict:
     """
-    Creates the meeting record, runs the heuristic slot pipeline (Step Functions
-    when available, in-process otherwise), then runs AI fairness scoring inline.
-    Returns the meeting dict with the top-level ai* fields populated.
+    Creates the meeting record, runs the slot pipeline in-process, then starts
+    AI fairness scoring (async in Lambda, inline locally). Returns the meeting
+    dict, with the top-level ai* fields when AI ran inline.
     """
-    account_id = os.environ.get("AWS_ACCOUNT_ID", "")
-    is_local = not account_id or os.environ.get("ENVIRONMENT") == "development"
-
     meeting = _meeting_repo.create_record(meeting_data, user_id)
     creator_profile = _user_repo.get_profile_raw(user_id)
     creator_tz = (creator_profile or {}).get("timezone", "UTC")
 
-    all_pids = list(set([user_id] + (meeting_data.participantIds or [])))
-    participant_profiles_for_sfn = []
-    for uid in all_pids:
-        p = _user_repo.get_profile_raw(uid)
-        if p:
-            participant_profiles_for_sfn.append({
-                "userId": uid,
-                "timezone": p.get("timezone", "UTC"),
-                "workingHours": p.get("workingHours", {"start": "09:00", "end": "18:00"}),
-                "workingDays": p.get("workingDays", [0, 1, 2, 3, 4]),
-                "lunchBreak": p.get("lunchBreak", {"start": "12:00", "duration": 60}),
-            })
-
-    sfn_input = {
+    payload = {
         "request_id": meeting.requestId,
         "creator_id": user_id,
         "participant_ids": meeting_data.participantIds,
@@ -390,40 +308,19 @@ def run_or_schedule(
         "date_range_end": meeting.dateRangeEnd.isoformat(),
         "duration_minutes": meeting.durationMinutes,
         "tz_offset_hours": get_tz_offset_hours(creator_tz),
-        "participant_profiles": participant_profiles_for_sfn,
         "preferred_hours": getattr(meeting_data, "preferredHours", None),
         "excluded_weekdays": getattr(meeting_data, "excludedWeekdays", None),
     }
-
-    if is_local:
-        try:
-            run_local_steps(sfn_input)
-        except Exception as local_exc:
-            logger.warning(f"Local scheduling failed for {meeting.requestId}: {local_exc}")
-    else:
-        try:
-            _start_and_wait(meeting.requestId, sfn_input)
-        except Exception as sfn_exc:
-            logger.warning(f"SFN failed for {meeting.requestId}, falling back to local: {sfn_exc}")
-            try:
-                run_local_steps(sfn_input)
-            except Exception as local_exc:
-                logger.warning(f"Local scheduling also failed for {meeting.requestId}: {local_exc}")
-
-        # Guard: SFN can return SUCCEEDED yet leave no slots in DynamoDB if the
-        # store_results step misbehaves. Re-run the workflow in-process if so.
-        if not _meeting_repo.get_slots(meeting.requestId):
-            logger.warning(f"No slots stored for {meeting.requestId} after SFN, running local fallback")
-            try:
-                run_local_steps(sfn_input)
-            except Exception as local_exc:
-                logger.warning(f"Local fallback after empty SFN failed for {meeting.requestId}: {local_exc}")
+    try:
+        run_local_steps(payload)
+    except Exception as exc:
+        logger.warning(f"Scheduling failed for {meeting.requestId}: {exc}")
 
     # Get AI scoring off this request's critical path: async self-invoke in
     # Lambda, inline locally or if the hand-off fails. When dispatched async,
     # ai_fields is None and we return right away with heuristic scores already
     # stored in DynamoDB.
-    ai_fields = dispatch_or_run_ai(meeting.requestId, sfn_input)
+    ai_fields = dispatch_or_run_ai(meeting.requestId, payload)
 
     meeting_dict = meeting.model_dump(mode="json")
     if ai_fields:
@@ -432,7 +329,7 @@ def run_or_schedule(
 
 
 def run_local_steps(payload: dict) -> None:
-    """Calls the workflow step handlers sequentially (SFN fallback path)."""
+    """Runs the slot pipeline: fetch participants → generate → score → store."""
     from src.handlers.workflow import (
         calculate_fairness,
         fetch_participants,

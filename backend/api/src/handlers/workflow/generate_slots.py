@@ -1,5 +1,5 @@
 """
-SFN State: GenerateCandidateSlots
+Pipeline step: GenerateCandidateSlots
 
 Input:  full payload from FetchParticipantData
 Output: adds candidate_slots (list of {startIso, endIso, conflictCount})
@@ -94,26 +94,27 @@ def handler(payload: dict) -> dict:
         except Exception as e:
             logger.warning(f"[sfn:generate_slots] calendar fetch failed uid={uid}: {e}")
 
-    # Supplement creator busy with booked Smart Scheduler meetings (covers
-    # users without a connected external calendar).
+    # Supplement everyone's busy list with their booked Smart Scheduler meetings
+    # (covers users without a connected external calendar).
     request_id = payload.get("request_id", "")
-    try:
-        from src.database.repository import MeetingRepository
-        _mtg_repo = MeetingRepository()
-        for m in _mtg_repo.get_user_meetings(creator_id):
-            if (
-                m.status in ("awaiting", "confirmed")
-                and m.selectedSlotStart
-                and m.requestId != request_id
-            ):
-                s = parse_naive_utc(str(m.selectedSlotStart))
-                if s is not None:
-                    e = s + timedelta(minutes=int(m.durationMinutes or 60))
-                    all_busy.setdefault(creator_id, []).append(
-                        {"start": s.isoformat(), "end": e.isoformat()}
-                    )
-    except Exception as _exc:
-        logger.warning(f"[generate_slots] SS busy fetch failed for {creator_id}: {_exc}")
+    from src.database.repository import MeetingRepository
+    _mtg_repo = MeetingRepository()
+    for uid in all_ids:
+        try:
+            for m in _mtg_repo.get_user_meetings(uid):
+                if (
+                    m.status in ("awaiting", "confirmed")
+                    and m.selectedSlotStart
+                    and m.requestId != request_id
+                ):
+                    s = parse_naive_utc(str(m.selectedSlotStart))
+                    if s is not None:
+                        e = s + timedelta(minutes=int(m.durationMinutes or 60))
+                        all_busy.setdefault(uid, []).append(
+                            {"start": s.isoformat(), "end": e.isoformat()}
+                        )
+        except Exception as _exc:
+            logger.warning(f"[generate_slots] SS busy fetch failed for {uid}: {_exc}")
 
     creator_busy = all_busy.get(creator_id, [])
 
