@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { apiGet } from '../apiClient';
+import { apiProxy } from '../apiClient';
 import { Ico } from '../ui/Primitives.jsx';
 import { initials, fairnessLabel, fairnessVar, tier } from '../lib/meetings';
 
@@ -8,7 +8,7 @@ export default function PublicProfile({ profile, currentUserId, onClose, onSched
 
   useEffect(() => {
     if (!profile?.id || !currentUserId || profile.id === currentUserId) return;
-    apiGet(`/api/users/${profile.id}/shared_meetings`).then(setShared).catch(() => {});
+    apiProxy(`shared_meetings:${profile.id}`).then(setShared).catch(() => {});
   }, [profile?.id, currentUserId]);
 
   useEffect(() => {

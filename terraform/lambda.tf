@@ -7,7 +7,7 @@ resource "aws_lambda_function" "api_handler" {
   filename      = "${path.module}/api_deployment.zip"
   function_name = "smart_scheduler_api"
   memory_size                    = 512
-  role                           = local.lab_role_arn
+  role                           = aws_iam_role.lambda.arn
   handler                        = "main.handler"
   runtime                        = "python3.12"
   timeout                        = 30
@@ -20,13 +20,15 @@ resource "aws_lambda_function" "api_handler" {
       FRONTEND_URL   = var.frontend_url
       GOOGLE_CLIENT_ID     = var.google_client_id
       GOOGLE_CLIENT_SECRET = var.google_client_secret
-      OPENAI_API_KEY       = var.openai_api_key
-      AI_FAIRNESS_MODEL    = "gpt-4.1-mini"
+      GEMINI_API_KEY       = var.gemini_api_key
+      AI_FAIRNESS_MODEL    = "gemini-3.5-flash-lite"
       WEBHOOK_BASE_URL     = aws_apigatewayv2_api.api_gateway.api_endpoint
     }
   }
 
   source_code_hash = filebase64sha256("${path.module}/api_deployment.zip")
+
+  depends_on = [aws_iam_role_policy_attachment.lambda_logs]
 }
 
 # --- API Gateway HTTP API (explicit, no target shortcut) ---
@@ -63,36 +65,11 @@ resource "aws_apigatewayv2_integration" "lambda" {
   payload_format_version = "2.0"
 }
 
-# --- Cognito JWT Authorizer ---
-# This is what validates the Bearer token on every protected request.
-# API Gateway checks the token against Cognito and injects the user's
-# claims (sub, email, etc.) into the Lambda event automatically.
-resource "aws_apigatewayv2_authorizer" "cognito_jwt" {
-  api_id           = aws_apigatewayv2_api.api_gateway.id
-  authorizer_type  = "JWT"
-  identity_sources = ["$request.header.Authorization"]
-  name             = "cognito-jwt-authorizer"
-
-  jwt_configuration {
-    audience = [aws_cognito_user_pool_client.client.id]
-    issuer   = "https://cognito-idp.us-east-1.amazonaws.com/${aws_cognito_user_pool.user_pool.id}"
-  }
-}
-
-# --- Protected Routes (require valid JWT) ---
-# ANY /{proxy+} catches all /api/* requests
-resource "aws_apigatewayv2_route" "protected" {
-  api_id             = aws_apigatewayv2_api.api_gateway.id
-  route_key          = "ANY /{proxy+}"
-  target             = "integrations/${aws_apigatewayv2_integration.lambda.id}"
-  authorization_type = "JWT"
-  authorizer_id      = aws_apigatewayv2_authorizer.cognito_jwt.id
-}
+# The app exposes only POST /api/proxy (validates the access token itself) and
+# the Google webhook — no gateway authorizer, no catch-all route.
 
 # --- CORS preflight (no auth) ---
-# Explicit OPTIONS route so preflight requests bypass the JWT authorizer on
-# ANY /{proxy+}. A method-specific route wins over ANY, so browser preflights
-# hit this no-auth route and get a 2xx + CORS headers instead of a 401.
+# Answers the browser preflight for POST /api/proxy with a 2xx + CORS headers.
 resource "aws_apigatewayv2_route" "options_preflight" {
   api_id    = aws_apigatewayv2_api.api_gateway.id
   route_key = "OPTIONS /{proxy+}"

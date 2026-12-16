@@ -19,74 +19,62 @@ def handle_profile(identity: dict) -> dict:
     user_id = identity["user_id"]
     email = identity["email"]
     display_name = identity["display_name"]
-    try:
-        _user_repo.ensure_profile(user_id, email, display_name)
-        profile = _user_repo.get_profile(user_id)
-        fairness = _user_repo.get_fairness(user_id)
-        if not profile:
-            raise HTTPException(status_code=404, detail="User not found")
-        metrics = fairness.meetingLoadMetrics if fairness else {}
-        last_updated = fairness.lastUpdatedAt.isoformat() if fairness and fairness.lastUpdatedAt else None
-        # Recalculate score at read time so passive recovery is reflected immediately
-        live_score = (
-            _fairness_engine.calculate_user_score(metrics, last_updated) if fairness else 100.0
-        )
-        # Count only recent cancellations (last 30 days) for the UI details panel
-        cutoff = datetime.now() - timedelta(days=30)
-        recent_cancellations = sum(
-            1 for ts in metrics.get("cancellation_timestamps", [])
-            if datetime.fromisoformat(str(ts)) > cutoff
-        )
-        return {
-            "id": user_id,
-            "name": profile.displayName,
-            "displayName": profile.displayName,
-            "email": profile.email,
-            "bio": profile.bio,
-            "role": profile.role,
-            "department": profile.department,
-            "skills": profile.skills,
-            "status_message": profile.statusMessage,
-            "statusMessage": profile.statusMessage,
-            "timezone": profile.timezone,
-            "workingHours": profile.workingHours,
-            "workingDays": profile.workingDays,
-            "lunchBreak": profile.lunchBreak,
-            "notificationPrefs": profile.notificationPrefs,
-            "showFairnessScore": profile.showFairnessScore,
-            "fairness_score": live_score,
-            "details": {
-                "meetings_this_week":      metrics.get("meetings_this_week", 0),
-                "fairness_balance":        round(float(metrics.get("fairness_balance", 0.0)), 1),
-                "inconvenient_count":      metrics.get("inconvenient_count", 0),
-                "convenient_count":        metrics.get("convenient_count", 0),
-                "cancellations_last_month": recent_cancellations,
-                "last_week_reset":         fairness.lastWeekReset if fairness else None,
-            },
-        }
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.warning(f"[profile] soft-fail for {user_id}: {exc}")
-        return {
-            "id": user_id,
-            "name": display_name,
-            "email": email,
-            "role": "Professional",
-            "fairness_score": 100.0,
-            "details": {"meetings_this_week": 0, "cancellations_last_month": 0, "prime_slots_accepted": 0},
-        }
+    _user_repo.ensure_profile(user_id, email, display_name)
+    profile = _user_repo.get_profile(user_id)
+    fairness = _user_repo.get_fairness(user_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found")
+    metrics = fairness.meetingLoadMetrics if fairness else {}
+    last_updated = fairness.lastUpdatedAt.isoformat() if fairness and fairness.lastUpdatedAt else None
+    # Recalculate score at read time so passive recovery is reflected immediately
+    live_score = (
+        _fairness_engine.calculate_user_score(metrics, last_updated) if fairness else 100.0
+    )
+    # Count only recent cancellations (last 30 days) for the UI details panel
+    cutoff = datetime.now() - timedelta(days=30)
+    recent_cancellations = sum(
+        1 for ts in metrics.get("cancellation_timestamps", [])
+        if datetime.fromisoformat(str(ts)) > cutoff
+    )
+    return {
+        "id": user_id,
+        "name": profile.displayName,
+        "displayName": profile.displayName,
+        "email": profile.email,
+        "bio": profile.bio,
+        "role": profile.role,
+        "department": profile.department,
+        "skills": profile.skills,
+        "status_message": profile.statusMessage,
+        "statusMessage": profile.statusMessage,
+        "timezone": profile.timezone,
+        "workingHours": profile.workingHours,
+        "workingDays": profile.workingDays,
+        "lunchBreak": profile.lunchBreak,
+        "notificationPrefs": profile.notificationPrefs,
+        "showFairnessScore": profile.showFairnessScore,
+        "fairness_score": live_score,
+        "details": {
+            "meetings_this_week":      metrics.get("meetings_this_week", 0),
+            "fairness_balance":        round(float(metrics.get("fairness_balance", 0.0)), 1),
+            "inconvenient_count":      metrics.get("inconvenient_count", 0),
+            "convenient_count":        metrics.get("convenient_count", 0),
+            "cancellations_last_month": recent_cancellations,
+            "last_week_reset":         fairness.lastWeekReset if fairness else None,
+        },
+    }
 
 
 def handle_update_profile(identity: dict, data: str | None) -> dict:
     if not data:
         raise HTTPException(status_code=400, detail="Missing data")
     try:
-        updates = json.loads(data)
-        updated = _user_repo.update_profile(identity["user_id"], updates)
-        return {"status": "success", "profile": updated.model_dump(mode="json")}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        updated = _user_repo.update_profile(identity["user_id"], json.loads(data))
+    except (ValueError, AttributeError) as exc:  # bad JSON or failed validation
+        raise HTTPException(status_code=400, detail=f"Invalid profile data: {exc}")
+    if not updated:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"status": "success", "profile": updated.model_dump(mode="json")}
 
 
 def handle_public_profile(identity: dict, action: str) -> dict:
@@ -108,38 +96,32 @@ def handle_public_profile(identity: dict, action: str) -> dict:
 
 
 def handle_profile_stats(identity: dict) -> dict:
-    try:
-        meetings = _meeting_repo.get_user_meetings(identity["user_id"])
-        return _user_repo.get_stats(identity["user_id"], meetings)
-    except Exception:
-        return {}
+    meetings = _meeting_repo.get_user_meetings(identity["user_id"])
+    return _user_repo.get_stats(identity["user_id"], meetings)
 
 
 def handle_list_users(identity: dict) -> list:
     from src.handlers.api import demo as _demo
-    try:
-        users = _user_repo.get_all_users(identity["user_id"])
-        # Demo colleagues are only visible to accounts that turned demo mode on.
-        if not _demo.is_enabled(identity["user_id"]):
-            users = [u for u in users if not _demo.is_demo_user(u.get("userId", ""))]
-        return [
-            {
-                "userId": u.get("userId", ""),
-                "id": u.get("userId", ""),
-                "displayName": u.get("displayName", ""),
-                "name": u.get("displayName", ""),
-                "email": u.get("email", ""),
-                "role": u.get("role", ""),
-                "department": u.get("department", ""),
-                "fairness_score": u.get("fairness_score", 100.0),
-                "skills": u.get("skills", []),
-                "statusMessage": u.get("statusMessage", ""),
-                "isDemo": _demo.is_demo_user(u.get("userId", "")),
-            }
-            for u in users
-        ]
-    except Exception:
-        return []
+    users = _user_repo.get_all_users(identity["user_id"])
+    # Demo colleagues are only visible to accounts that turned demo mode on.
+    if not _demo.is_enabled(identity["user_id"]):
+        users = [u for u in users if not _demo.is_demo_user(u.get("userId", ""))]
+    return [
+        {
+            "userId": u.get("userId", ""),
+            "id": u.get("userId", ""),
+            "displayName": u.get("displayName", ""),
+            "name": u.get("displayName", ""),
+            "email": u.get("email", ""),
+            "role": u.get("role", ""),
+            "department": u.get("department", ""),
+            "fairness_score": u.get("fairness_score", 100.0),
+            "skills": u.get("skills", []),
+            "statusMessage": u.get("statusMessage", ""),
+            "isDemo": _demo.is_demo_user(u.get("userId", "")),
+        }
+        for u in users
+    ]
 
 
 def handle_shared_meetings(identity: dict, action: str) -> dict:

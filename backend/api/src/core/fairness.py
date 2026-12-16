@@ -55,16 +55,22 @@ class FairnessEngine:
 
         Balance drifts back toward 0 (neutral) at 2%/day so old history fades.
         """
+        return max(0.0, min(100.0, 50.0 + self.decayed_balance(metrics, last_updated)))
+
+    def decayed_balance(self, metrics: dict, last_updated: Optional[str] = None) -> float:
+        """Stored balance after drift toward 0 — 2% per day since last_updated, capped at 30%.
+
+        Every write must store this decayed value (and reset last_updated), or the
+        next booking adds onto the un-faded balance and the fade is lost.
+        """
         balance = float(metrics.get('fairness_balance', 0.0))
-        # Drift toward 0 (neutral) — 2% per day, capped at 30% total
         if last_updated:
             try:
                 days = (datetime.now() - datetime.fromisoformat(str(last_updated))).days
-                drift_pct = min(days * 0.02, 0.30)
-                balance = balance * (1.0 - drift_pct)
+                balance = balance * (1.0 - min(days * 0.02, 0.30))
             except (ValueError, TypeError):
                 pass
-        return max(0.0, min(100.0, 50.0 + balance))
+        return balance
 
     # ---------------------------------------------------------------------------
     # Slot scoring (Social Fairness Algorithm)
@@ -432,7 +438,7 @@ class FairnessEngine:
           50 = neutral, 100 = highly owed, 0 = has been getting great slots
         """
         metrics = current_state.get('meetingLoadMetrics', {})
-        balance = float(metrics.get('fairness_balance', 0.0))
+        balance = self.decayed_balance(metrics, current_state.get('lastUpdatedAt'))
         delta   = self._impact_to_balance_delta(slot_fairness_impact)
         balance = max(-50.0, min(50.0, balance + delta))
 
@@ -446,8 +452,7 @@ class FairnessEngine:
             'inconvenient_count':      int(metrics.get('inconvenient_count', 0)) + (1 if is_inconvenient else 0),
             'convenient_count':        int(metrics.get('convenient_count', 0)) + (0 if is_inconvenient else 1),
         }
-        last_updated = current_state.get('lastUpdatedAt')
-        new_score = self.calculate_user_score(new_metrics, last_updated)
+        new_score = self.calculate_user_score(new_metrics)  # balance is already decayed to now
 
         return {
             'fairnessScore':             new_score,
@@ -461,7 +466,7 @@ class FairnessEngine:
         Cancellation penalises the balance (you broke others' plans) — −5 pts.
         """
         metrics = current_state.get('meetingLoadMetrics', {})
-        balance = float(metrics.get('fairness_balance', 0.0))
+        balance = self.decayed_balance(metrics, current_state.get('lastUpdatedAt'))
         balance = max(-50.0, balance - 5.0)  # cancellation penalty
 
         cancel_timestamps = list(metrics.get('cancellation_timestamps', []))
@@ -472,8 +477,7 @@ class FairnessEngine:
             'fairness_balance':        round(balance, 1),
             'cancellation_timestamps': cancel_timestamps,
         }
-        last_updated = current_state.get('lastUpdatedAt')
-        new_score = self.calculate_user_score(new_metrics, last_updated)
+        new_score = self.calculate_user_score(new_metrics)  # balance is already decayed to now
 
         return {
             'fairnessScore':      new_score,

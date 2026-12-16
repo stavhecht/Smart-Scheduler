@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
-import { apiPost } from '../apiClient';
+import { apiProxy } from '../apiClient';
 import { useToast } from '../context/ToastContext.jsx';
 import { Ico, SecHead, Toggle } from '../ui/Primitives.jsx';
 import { initials, fairnessLabel, fairnessVar, tier } from '../lib/meetings';
@@ -80,7 +80,7 @@ export default function SettingsView({
   const save = async () => {
     setSaving(true);
     try {
-      const res = await apiPost('/api/profile/update', draft);
+      const res = await apiProxy('update_profile', draft);
       if (res?.status === 'success') {
         const merged = { ...profile, ...res.profile, name: res.profile.displayName };
         onProfileUpdate?.(merged);
@@ -101,7 +101,7 @@ export default function SettingsView({
   const resetFairness = async () => {
     setResetting(true);
     try {
-      const result = await apiPost('/api/profile/fairness/reset', {});
+      const result = await apiProxy('reset_fairness');
       onProfileUpdate?.({
         ...profile,
         fairness_score: result.fairnessScore,
@@ -130,7 +130,6 @@ export default function SettingsView({
 
   const activeDays = draft.workingDays.length;
   const google = calendarStatus?.google;
-  const ics = calendarStatus?.ics;
   const demo = calendarStatus?.demo;
   const demoOn = demo?.enabled === true;
   const demoPeople = (demoOn ? demo?.users : demo?.available) || [];
@@ -460,19 +459,6 @@ export default function SettingsView({
                 <button className="btn p" onClick={() => onCalendarConnect('google')}>Connect</button>
               )}
             </div>
-
-            {ics?.connected && (
-              <div className="f-row wide">
-                <div>
-                  <div className="f-name" style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-                    <i className="dot confirmed" />
-                    Outlook (.ics feed)
-                  </div>
-                  <div className="f-hint">Read-only availability feed</div>
-                </div>
-                <button className="btn s" onClick={() => setDisconnectAsk('ics')}>Disconnect</button>
-              </div>
-            )}
 
             <div className="f-row wide">
               <div>

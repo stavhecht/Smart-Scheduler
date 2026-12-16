@@ -44,7 +44,7 @@ _mangum = Mangum(app)
 
 
 def handler(event, context):
-    print(f"[handler] event: {event}")
+    # Never log `event`: it carries the bearer token and OAuth codes.
     if 'sfn_action' in event:
         return sfn_router(event, context)
     return _mangum(event, context)

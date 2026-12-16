@@ -1,5 +1,5 @@
 """
-SFN State: StoreResults
+Pipeline step: StoreResults
 
 Persists the final ranked slots to DynamoDB by selecting the best from
 scored_slots.

@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { apiGet } from '../apiClient';
+import { apiProxy } from '../apiClient';
 import { useToast } from '../context/ToastContext.jsx';
 import { Ico } from '../ui/Primitives.jsx';
 import { fmtDate, fmtDay, fmtTime, fmtDuration, initials } from '../lib/meetings';
@@ -56,7 +56,7 @@ export default function CreateMeetingModal({
   /* The directory usually arrives with the app; fetch only if it hasn't. */
   useEffect(() => {
     if (users.length) { setDirectory(users); return; }
-    apiGet('/api/users')
+    apiProxy('list_users')
       .then(data => setDirectory(Array.isArray(data) ? data : []))
       .catch(() => toast('Could not load the user directory.', 'error'));
   // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { apiPost } from '../apiClient';
+import { apiProxy } from '../apiClient';
 import { useToast } from '../context/ToastContext.jsx';
 import { Ico } from '../ui/Primitives.jsx';
 import { meetingCode } from '../lib/meetings';
@@ -52,7 +52,7 @@ export default function EditMeetingModal({ meeting, onClose, onSaved }) {
       const daysForward = range === 'custom'
         ? Math.max(1, Math.min(90, Number(customDays) || 7))
         : parseInt(range, 10);
-      const result = await apiPost(`/api/meetings/${meeting.requestId}/edit`, {
+      const result = await apiProxy(`edit:${meeting.requestId}`, {
         title: title.trim(),
         description,
         durationMinutes: Number(duration),

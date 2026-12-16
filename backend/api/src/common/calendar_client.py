@@ -19,9 +19,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import List, Optional, Dict
 
+from src.common.time_utils import parse_naive_utc
 from src.database.repository import CalendarRepository as _CalRepo, UserRepository as _UserRepo
 
 _cal_repo = _CalRepo()
@@ -190,8 +191,13 @@ def _ensure_fresh_google_token(user_id: str) -> Optional[str]:
                 'calendar_email': tokens.get('calendarEmail', ''),
             })
     except Exception as e:
-        print(f"[calendar] Google token refresh failed for {user_id}: {e} — deleting stale tokens so user is prompted to reconnect")
-        _cal_repo.delete_oauth_tokens(user_id, 'google')
+        # Only a revoked/expired grant means the stored tokens are dead. Anything
+        # else (timeout, 5xx) is transient: keep them and skip just this call.
+        if 'invalid_grant' in str(e):
+            print(f"[calendar] Google grant revoked for {user_id}: {e} — deleting tokens so user is prompted to reconnect")
+            _cal_repo.delete_oauth_tokens(user_id, 'google')
+        else:
+            print(f"[calendar] Google token refresh failed for {user_id} (keeping tokens): {e}")
         return None
 
     return access_token
@@ -313,98 +319,6 @@ def delete_google_event(user_id: str, event_id: str) -> bool:
         return False
 
 
-# ---------------------------------------------------------------------------
-# .ics calendar feed support (no OAuth registration needed)
-# ---------------------------------------------------------------------------
-
-def _ics_prop(vevent: str, prop: str) -> str:
-    """Extract a simple property value from a VEVENT block string."""
-    for line in vevent.splitlines():
-        if line.startswith(prop + ':') or line.startswith(prop + ';'):
-            colon_idx = line.index(':')
-            return line[colon_idx + 1:].strip()
-    return ''
-
-
-def _ics_parse_dt(vevent: str, prop: str) -> Optional[datetime]:
-    """Parse a DTSTART or DTEND value from a VEVENT block into a naive UTC datetime."""
-    raw = ''
-    for line in vevent.splitlines():
-        if line.startswith(prop + ':') or line.startswith(prop + ';'):
-            colon_idx = line.index(':')
-            raw = line[colon_idx + 1:].strip()
-            break
-    if not raw:
-        return None
-    try:
-        raw = raw.rstrip('Z')
-        # DATE-only: YYYYMMDD
-        if len(raw) == 8:
-            return datetime(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
-        # DATETIME: YYYYMMDDTHHMMSS
-        clean = raw.replace('-', '').replace(':', '')
-        if 'T' in clean:
-            d, t = clean.split('T', 1)
-            return datetime(int(d[:4]), int(d[4:6]), int(d[6:8]),
-                            int(t[:2]), int(t[2:4]), int(t[4:6]) if len(t) >= 6 else 0)
-        return datetime.fromisoformat(raw)
-    except Exception:
-        return None
-
-
-def get_ics_events(ics_url: str, time_min_iso: str, time_max_iso: str) -> List[dict]:
-    """
-    Fetch and parse a public .ics calendar feed URL.
-    Returns events in the same format as get_google_events.
-    Pure stdlib — no external libraries required.
-    """
-    try:
-        req = urllib.request.Request(ics_url, headers={'User-Agent': 'SmartScheduler/1.0'})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = resp.read().decode('utf-8', errors='replace')
-    except Exception:
-        return []
-
-    events = []
-    try:
-        t_min = datetime.fromisoformat(time_min_iso.rstrip('Z'))
-        t_max = datetime.fromisoformat(time_max_iso.rstrip('Z'))
-    except Exception:
-        t_min = t_max = None
-
-    try:
-        for block in raw.split('BEGIN:VEVENT')[1:]:
-            end_idx = block.find('END:VEVENT')
-            if end_idx == -1:
-                continue
-            vevent = block[:end_idx]
-
-            if _ics_prop(vevent, 'STATUS').upper() == 'CANCELLED':
-                continue
-
-            dtstart = _ics_parse_dt(vevent, 'DTSTART')
-            dtend   = _ics_parse_dt(vevent, 'DTEND')
-            if not dtstart:
-                continue
-
-            ev_end = dtend or (dtstart + timedelta(hours=1))
-
-            # Filter to requested time range
-            if t_min and t_max:
-                if dtstart >= t_max or ev_end <= t_min:
-                    continue
-
-            events.append({
-                'summary': _ics_prop(vevent, 'SUMMARY') or 'Busy',
-                'start':   dtstart.isoformat() + 'Z',
-                'end':     ev_end.isoformat() + 'Z',
-            })
-    except Exception:
-        pass
-
-    return events
-
-
 def generate_ics_content(title: str, start_iso: str, end_iso: str,
                           attendee_emails: List[str] = None) -> str:
     """Generate a valid .ics file string suitable for a meeting invite download."""
@@ -445,20 +359,17 @@ def generate_ics_content(title: str, start_iso: str, end_iso: str,
 
 def get_user_busy_slots(user_id: str, date_start: datetime, date_end: datetime) -> List[dict]:
     """
-    Returns a unified list of busy time windows from the user's connected calendars.
-    Tries Google first, then .ics feed URL.
-    Returns [] if no calendar connected.
+    Returns busy time windows from the user's Google Calendar, or the demo
+    persona's synthetic calendar. [] if neither is connected.
     Each entry: {"start": ISO string, "end": ISO string, "summary": string}
     """
-    time_min = date_start.isoformat() + 'Z'
-    time_max = date_end.isoformat() + 'Z'
+    # Naive UTC + 'Z': a zoned datetime would otherwise give "...+00:00Z", which Google rejects.
+    time_min = parse_naive_utc(date_start.isoformat()).isoformat() + 'Z'
+    time_max = parse_naive_utc(date_end.isoformat()).isoformat() + 'Z'
 
     events = get_google_events(user_id, time_min, time_max)
     if events:
         return events
-    ics_url = _cal_repo.get_ics_url(user_id)
-    if ics_url:
-        return get_ics_events(ics_url, time_min, time_max)
     # Demo-mode colleagues — returns [] for every user without a MOCKCAL record.
     from src.common import mock_calendar
     return mock_calendar.get_mock_events(user_id, time_min, time_max)
@@ -467,36 +378,38 @@ def get_user_busy_slots(user_id: str, date_start: datetime, date_end: datetime) 
 def write_meeting_to_calendars(creator_id: str, participant_ids: List[str],
                                 title: str, start_iso: str, end_iso: str) -> dict:
     """
-    Best-effort: write a confirmed meeting to every participant's connected calendar.
-    Returns {"event_ids": {userId: externalEventId}, "failed": [userId, ...]}.
+    Best-effort: put a booked meeting on everyone's Google Calendar.
+    One event, owned by the organizer with the others as attendees — Google adds
+    it to each attendee's calendar itself, so nobody gets copies. Only when the
+    organizer has no Google connection does each connected participant get a
+    private event (no attendees, so those copies don't invite each other).
+    Returns {"event_ids": {userId: "google:<id>"}, "failed": [userId, ...]}.
     """
     from src.common import mock_calendar
 
-    # Demo colleagues have no Google account — the confirmed meeting is written
-    # only to the calendars of real, connected users.
-    all_ids = [
-        uid for uid in ({creator_id} | set(participant_ids))
-        if not mock_calendar.is_mock_user(uid)
+    # Demo colleagues have no Google account.
+    real_ids = [
+        uid for uid in dict.fromkeys([creator_id, *participant_ids])
+        if uid and not mock_calendar.is_mock_user(uid)
     ]
-    attendee_emails = []
-    for uid in all_ids:
-        tokens_g = _cal_repo.get_oauth_tokens(uid, 'google')
-        email = (tokens_g or {}).get('calendarEmail', '')
-        if email:
-            attendee_emails.append(email)
+    tokens = {uid: _cal_repo.get_oauth_tokens(uid, 'google') for uid in real_ids}
+    connected = [uid for uid in real_ids if tokens[uid]]
+    if creator_id in connected:
+        emails = [tokens[uid].get('calendarEmail') for uid in connected if tokens[uid].get('calendarEmail')]
+        owners = {creator_id: emails}
+    else:
+        owners = {uid: [] for uid in connected}
 
     event_ids: Dict[str, str] = {}
     failed_ids: List[str] = []
-    for uid in all_ids:
+    for uid, attendee_emails in owners.items():
         try:
-            if _cal_repo.get_oauth_tokens(uid, 'google'):
-                profile = _user_repo.get_profile_raw(uid) or {}
-                tz = profile.get('timezone', 'UTC') or 'UTC'
-                eid = create_google_event(uid, title, start_iso, end_iso, attendee_emails, user_timezone=tz)
-                if eid:
-                    event_ids[uid] = f"google:{eid}"
-                else:
-                    failed_ids.append(uid)
+            tz = (_user_repo.get_profile_raw(uid) or {}).get('timezone') or 'UTC'
+            eid = create_google_event(uid, title, start_iso, end_iso, attendee_emails, user_timezone=tz)
+            if eid:
+                event_ids[uid] = f"google:{eid}"
+            else:
+                failed_ids.append(uid)
         except Exception as e:
             print(f"[calendar] write failed for uid={uid}: {e}")
             failed_ids.append(uid)

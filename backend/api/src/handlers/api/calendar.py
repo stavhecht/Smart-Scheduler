@@ -26,11 +26,6 @@ def handle_calendar_events(identity: dict, data: str | None) -> list:
             return []
         user_id = identity["user_id"]
         events = calendar_client.get_google_events(user_id, time_min, time_max)
-        ics_url = _cal_repo.get_ics_url(user_id)
-        if ics_url:
-            for ev in calendar_client.get_ics_events(ics_url, time_min, time_max):
-                ev["source"] = "ics"
-                events.append(ev)
         # Empty unless this account itself carries a mock calendar.
         events.extend(mock_calendar.get_mock_events(user_id, time_min, time_max))
         return events
@@ -43,8 +38,6 @@ def handle_calendar_status(identity: dict) -> dict:
     try:
         user_id = identity["user_id"]
         result = _cal_repo.get_connected_calendars(user_id)
-        ics_url = _cal_repo.get_ics_url(user_id)
-        result["ics"] = {"connected": bool(ics_url), "url": ics_url}
         result["demo"] = _demo.handle_demo_status(identity)
         result["mock"] = mock_calendar.describe(user_id) or {"connected": False}
         return result
@@ -52,7 +45,6 @@ def handle_calendar_status(identity: dict) -> dict:
         logger.warning(f"[calendar_status] {exc}")
         return {
             "google": {"connected": False, "email": ""},
-            "ics": {"connected": False, "url": ""},
             "demo": {"enabled": False, "users": []},
             "mock": {"connected": False},
         }

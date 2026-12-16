@@ -8,6 +8,7 @@ from urllib.parse import unquote
 from src.common import calendar_client
 from fastapi import HTTPException
 
+from src.common.time_utils import parse_naive_utc
 from src.common.timezone import get_tz_offset_hours
 from src.core.fairness import engine as fairness_engine
 from src.database import models
@@ -44,42 +45,32 @@ def _demo_auto_accepts(meeting: dict) -> list:
     ]
 
 
-def _record_demo_accepts(
-    request_id: str, user_ids: list, slot_utc: datetime | None,
-    duration_minutes: int, apply_fairness: bool = True,
-) -> None:
-    """Log each auto-accept and move the demo user's fairness as a real accept would."""
+def _log_demo_accepts(request_id: str, user_ids: list) -> None:
     for uid in user_ids:
-        if apply_fairness and slot_utc is not None:
-            _apply_personal_fairness(uid, slot_utc, duration_minutes)
         _meeting_repo.log_activity(request_id, "accepted", uid, {"auto": "demo"})
 
 
 def handle_meetings(identity: dict) -> list:
     user_id = identity["user_id"]
-    try:
-        meetings = _meeting_repo.get_user_meetings(user_id)
-        logger.info(f"[meetings] user_id={user_id} → found {len(meetings)} meetings")
-        all_pids: set = set()
-        for m in meetings:
-            all_pids.update(m.participantUserIds)
-            all_pids.add(m.creatorUserId)
-        name_map = _user_repo.get_by_ids(list(all_pids))
-        result = []
-        for m in meetings:
-            slots = _meeting_repo.get_slots(m.requestId)
-            d = m.model_dump(mode="json")
-            d["slots"] = [s.model_dump(mode="json") for s in slots]
-            d["userRole"] = "organizer" if m.creatorUserId == user_id else "participant"
-            d["participantNames"] = {
-                pid: name_map.get(pid, {"name": pid, "email": ""})
-                for pid in (set(m.participantUserIds) | {m.creatorUserId})
-            }
-            result.append(d)
-        return result
-    except Exception as exc:
-        logger.error(f"[meetings] failed for {user_id}: {exc}", exc_info=True)
-        return []
+    meetings = _meeting_repo.get_user_meetings(user_id)
+    logger.info(f"[meetings] user_id={user_id} → found {len(meetings)} meetings")
+    all_pids: set = set()
+    for m in meetings:
+        all_pids.update(m.participantUserIds)
+        all_pids.add(m.creatorUserId)
+    name_map = _user_repo.get_by_ids(list(all_pids))
+    result = []
+    for m in meetings:
+        slots = _meeting_repo.get_slots(m.requestId)
+        d = m.model_dump(mode="json")
+        d["slots"] = [s.model_dump(mode="json") for s in slots]
+        d["userRole"] = "organizer" if m.creatorUserId == user_id else "participant"
+        d["participantNames"] = {
+            pid: name_map.get(pid, {"name": pid, "email": ""})
+            for pid in (set(m.participantUserIds) | {m.creatorUserId})
+        }
+        result.append(d)
+    return result
 
 
 def handle_create_meeting(identity: dict, data: str | None) -> dict:
@@ -108,41 +99,42 @@ def handle_book(identity: dict, action: str, data: str | None) -> dict:
     parts = action.split(":", 2)
     if len(parts) < 3:
         raise HTTPException(status_code=400, detail="Invalid book action (expected book:<id>:<slot>)")
-    request_id, slot_start_iso = parts[1], unquote(parts[2])
+    request_id = parts[1]
     user_id = identity["user_id"]
+    try:
+        # Slots are stored under SLOT#<isoformat()> ("+00:00"); the client sends "Z".
+        slot_start_iso = datetime.fromisoformat(unquote(parts[2])).isoformat()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid slot time")
 
     meeting = _meeting_repo.get_meta(request_id)
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
-    if meeting.get("status") in BOOKED_STATUSES:
-        raise HTTPException(status_code=409, detail="This meeting has already been booked — please refresh and try another slot")
-
+    if meeting.get("creatorUserId") != user_id:
+        raise HTTPException(status_code=403, detail="Only the organizer can book a slot")
+    if meeting.get("status") != "pending":
+        raise HTTPException(status_code=409, detail="This meeting is no longer open for booking — please refresh")
     slot_data = _meeting_repo.get_slot(request_id, slot_start_iso)
+    if not slot_data:
+        raise HTTPException(status_code=404, detail="That time is not one of this meeting's suggested slots")
 
     # Booking parks the meeting in `awaiting` — invitees still have to accept.
     # A meeting with no invitees (or only demo colleagues, who accept on the
     # spot) has nobody left to wait on, so it is confirmed outright.
-    # (Conditional write — raises 409 if slot already taken.)
-    auto_accepted = _demo_auto_accepts(meeting)
-    booked_status = _status_after_responses({**meeting, "acceptedBy": auto_accepted})
-    _meeting_repo.confirm_slot(request_id, slot_start_iso, booked_status)
-    # Update organizer's personal fairness only after successful confirmation
-    slot_utc = datetime.fromisoformat(slot_start_iso)
-    _apply_personal_fairness(user_id, slot_utc, int(meeting.get("durationMinutes", 60)))
-    _meeting_repo.log_activity(request_id, "booked", user_id)
-
-    # Update local dict to reflect the booked state so the response is accurate.
     # Clear any previous round's declines so participants start fresh.
-    meeting["status"] = booked_status
-    meeting["selectedSlotStart"] = slot_start_iso
-    meeting["acceptedBy"] = auto_accepted
-    meeting["declinedBy"] = []
-    meeting["declineDetails"] = {}
-    meeting["updatedAt"] = datetime.now().isoformat()
-    _meeting_repo.update_meta(request_id, meeting)
-    _record_demo_accepts(
-        request_id, auto_accepted, slot_utc, int(meeting.get("durationMinutes", 60))
-    )
+    auto_accepted = _demo_auto_accepts(meeting)
+    meeting.update({
+        "status": _status_after_responses({**meeting, "acceptedBy": auto_accepted}),
+        "selectedSlotStart": slot_start_iso,
+        "acceptedBy": auto_accepted,
+        "declinedBy": [],
+        "declineDetails": {},
+        "updatedAt": datetime.now().isoformat(),
+    })
+    # Versioned write — a second booking racing this one gets a 409.
+    _save_and_charge(request_id, meeting, [user_id, *auto_accepted])
+    _meeting_repo.log_activity(request_id, "booked", user_id)
+    _log_demo_accepts(request_id, auto_accepted)
 
     end_iso = _compute_end_iso(slot_start_iso, slot_data, meeting)
     ics_content = calendar_client.generate_ics_content(
@@ -152,7 +144,7 @@ def handle_book(identity: dict, action: str, data: str | None) -> dict:
     return {
         "status": "success",
         "message": (
-            "Meeting confirmed successfully" if booked_status == "confirmed"
+            "Meeting confirmed successfully" if meeting["status"] == "confirmed"
             else "Time booked — waiting on participants to accept"
         ),
         "meeting": meeting,
@@ -169,6 +161,8 @@ def handle_accept(identity: dict, action: str) -> dict:
         raise HTTPException(status_code=404, detail="Meeting not found")
     if user_id not in meeting.get("participantUserIds", []):
         raise HTTPException(status_code=403, detail="You are not a participant in this meeting")
+    if meeting.get("status") == "cancelled":
+        raise HTTPException(status_code=400, detail="This meeting was cancelled")
     accepted = meeting.get("acceptedBy", [])
     if user_id not in accepted:
         accepted.append(user_id)
@@ -182,14 +176,9 @@ def handle_accept(identity: dict, action: str) -> dict:
     if meeting.get("status") in BOOKED_STATUSES:
         meeting["status"] = _status_after_responses(meeting)
     meeting["updatedAt"] = datetime.now().isoformat()
-    _meeting_repo.update_meta(request_id, meeting)
+    # Fairness is charged once per booking — a repeat accept charges nothing.
+    _save_and_charge(request_id, meeting, [user_id])
     _meeting_repo.log_activity(request_id, "accepted", user_id)
-    # Update participant's personal fairness — only possible once the slot is booked
-    slot_start = meeting.get("selectedSlotStart")
-    if slot_start:
-        _apply_personal_fairness(user_id, datetime.fromisoformat(slot_start), int(meeting.get("durationMinutes", 60)))
-    else:
-        logger.info(f"[fairness_update] accept for {request_id}: meeting not yet booked, skipping fairness")
     return {
         "status": "success",
         "message": "Meeting accepted",
@@ -247,11 +236,8 @@ def handle_decline(identity: dict, action: str, data: str | None) -> dict:
     reshuffled = False
     if all_declined and meeting.get("status") in BOOKED_STATUSES:
         # All invited users declined — reshuffle: release the slot, regenerate, back to pending
-        if ext_ids := meeting.get("externalEventIds"):
-            try:
-                calendar_client.remove_meeting_from_calendars(ext_ids)
-            except Exception as exc:
-                logger.error(f"Calendar delete failed on all-decline reshuffle for {request_id}: {exc}")
+        ext_ids = meeting.get("externalEventIds") or {}
+        charges = meeting.get("fairnessDeltas") or {}
         # `daysForward` on the record preserves the user's original intent (the
         # LLM parser can return 1 for "tomorrow"/"on Friday"). For the reshuffle
         # search itself, floor at 7 days so once we shift the anchor to `now`
@@ -265,10 +251,18 @@ def handle_decline(identity: dict, action: str, data: str | None) -> dict:
             "selectedSlotStart": None,
             "acceptedBy": [],
             "externalEventIds": {},
+            "fairnessDeltas": {},
             "dateRangeStart": now.isoformat(),
             "dateRangeEnd": (now + timedelta(days=search_days)).isoformat(),
         })
         _meeting_repo.update_meta(request_id, meeting)
+        # Same as a reschedule: the booking is off, so refund what it charged.
+        _refund_fairness(charges)
+        if ext_ids:
+            try:
+                calendar_client.remove_meeting_from_calendars(ext_ids)
+            except Exception as exc:
+                logger.error(f"Calendar delete failed on all-decline reshuffle for {request_id}: {exc}")
         _meeting_repo.delete_slots(request_id)
         from src.handlers.api._scheduling import build_reschedule_payload, run_local_steps
         sched_payload = build_reschedule_payload(meeting, meeting.get("creatorUserId", ""), request_id, search_days)
@@ -296,23 +290,33 @@ def handle_cancel(identity: dict, action: str) -> dict:
         raise HTTPException(status_code=404, detail="Meeting not found")
     if meeting.get("creatorUserId") != user_id:
         raise HTTPException(status_code=403, detail="Only the organizer can cancel a meeting")
-    if ext_ids := meeting.get("externalEventIds"):
+    if meeting.get("status") == "cancelled":
+        raise HTTPException(status_code=409, detail="This meeting is already cancelled")
+    ext_ids = meeting.get("externalEventIds") or {}
+    charges = meeting.get("fairnessDeltas") or {}
+    now = datetime.now().isoformat()
+    meeting.update({
+        "status": "cancelled",
+        "cancelledAt": now,
+        "cancelledBy": user_id,
+        "updatedAt": now,
+        "fairnessDeltas": {},
+    })
+    _meeting_repo.update_meta(request_id, meeting)
+    # The meeting won't happen: refund what its booking charged everyone.
+    _refund_fairness(charges)
+    _user_repo.update_fairness_on_cancel(user_id)
+    if ext_ids:
         try:
             cleanup = calendar_client.remove_meeting_from_calendars(ext_ids)
-            logger.info(
-                f"[cancel] calendar cleanup for {request_id}: "
-                f"deleted={len(cleanup['succeeded'])} failed={len(cleanup['failed'])}"
-            )
             if cleanup["failed"]:
                 logger.warning(
                     f"[cancel] {request_id} could not delete events for users: {cleanup['failed']}"
                 )
         except Exception as exc:
             logger.error(f"Calendar delete failed during cancel for {request_id}: {exc}")
-    updated = _meeting_repo.cancel(request_id, user_id)
-    _user_repo.update_fairness_on_cancel(user_id)
     _meeting_repo.log_activity(request_id, "cancelled", user_id)
-    return {"status": "success", "message": "Meeting cancelled", "meeting": updated}
+    return {"status": "success", "message": "Meeting cancelled", "meeting": meeting}
 
 
 def handle_edit(identity: dict, action: str, data: str | None) -> dict:
@@ -381,8 +385,8 @@ def handle_edit(identity: dict, action: str, data: str | None) -> dict:
         if payload.excludedWeekdays is not None:
             updated["excludedWeekdays"] = payload.excludedWeekdays
         now = datetime.now()
-        # Demo colleagues re-accept straight away; their fairness was already
-        # moved when the time was booked, so it is not applied a second time.
+        # Demo colleagues re-accept straight away. Fairness stays charged from the
+        # original booking (fairnessDeltas), so nobody is charged again on re-accept.
         auto_accepted = _demo_auto_accepts(updated)
         updated["acceptedBy"] = auto_accepted
         updated["declinedBy"] = []
@@ -390,7 +394,7 @@ def handle_edit(identity: dict, action: str, data: str | None) -> dict:
         updated["status"] = _status_after_responses(updated)
         updated["updatedAt"] = now.isoformat()
         _meeting_repo.update_meta(request_id, updated)
-        _record_demo_accepts(request_id, auto_accepted, None, 0, apply_fairness=False)
+        _log_demo_accepts(request_id, auto_accepted)
         external_ids = updated.get("externalEventIds") or {}
         if external_ids:
             try:
@@ -416,7 +420,8 @@ def handle_book_custom(identity: dict, action: str, data: str | None) -> dict:
         raise HTTPException(status_code=400, detail="Missing data for book_custom")
     try:
         slot_info = json.loads(data)
-    except Exception as exc:
+        start = datetime.fromisoformat(slot_info.get("startIso", ""))
+    except (ValueError, AttributeError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid book_custom data: {exc}")
 
     meeting = _meeting_repo.get_meta(request_id)
@@ -424,27 +429,24 @@ def handle_book_custom(identity: dict, action: str, data: str | None) -> dict:
         raise HTTPException(status_code=404, detail="Meeting not found")
     if meeting.get("creatorUserId") != user_id:
         raise HTTPException(status_code=403, detail="Only the organizer can book a slot")
+    if meeting.get("status") != "pending":
+        raise HTTPException(status_code=409, detail="This meeting is no longer open for booking — please refresh")
 
-    slot_start_iso = slot_info.get("startIso", "")
+    slot_start_iso = start.isoformat()
     slot_end_iso = slot_info.get("endIso", "")
-    fairness_impact = float(slot_info.get("fairnessImpact", -2.0))
-    if not slot_start_iso:
-        raise HTTPException(status_code=400, detail="startIso is required")
-
     effective_end = slot_end_iso or (
-        datetime.fromisoformat(slot_start_iso) + timedelta(minutes=int(meeting.get("durationMinutes", 60)))
+        start + timedelta(minutes=int(meeting.get("durationMinutes", 60)))
     ).isoformat()
     slot = models.SuggestedTimeSlot(
         requestId=request_id,
-        startIso=datetime.fromisoformat(slot_start_iso),
+        startIso=start,
         endIso=datetime.fromisoformat(effective_end),
         score=float(slot_info.get("score", 50.0)),
-        fairnessImpact=fairness_impact,
+        fairnessImpact=float(slot_info.get("fairnessImpact", -2.0)),
         conflictCount=slot_info.get("conflictCount", 0),
         explanation=slot_info.get("explanation", "Manually selected time"),
     )
     _meeting_repo.write_slot(request_id, slot_start_iso, slot.model_dump(mode="json"))
-    _apply_personal_fairness(user_id, datetime.fromisoformat(slot_start_iso), int(meeting.get("durationMinutes", 60)))
     # Same as handle_book: a fresh booking waits on the invitees' accepts,
     # except for demo colleagues, who accept on the spot.
     auto_accepted = _demo_auto_accepts(meeting)
@@ -454,12 +456,9 @@ def handle_book_custom(identity: dict, action: str, data: str | None) -> dict:
     meeting["status"] = _status_after_responses(meeting)
     meeting["selectedSlotStart"] = slot_start_iso
     meeting["updatedAt"] = datetime.now().isoformat()
-    _meeting_repo.update_meta(request_id, meeting)
+    _save_and_charge(request_id, meeting, [user_id, *auto_accepted])
     _meeting_repo.log_activity(request_id, "booked", user_id, {"custom": True})
-    _record_demo_accepts(
-        request_id, auto_accepted, datetime.fromisoformat(slot_start_iso),
-        int(meeting.get("durationMinutes", 60)),
-    )
+    _log_demo_accepts(request_id, auto_accepted)
 
     ics_content = calendar_client.generate_ics_content(
         title=meeting.get("title", "Meeting"), start_iso=slot_start_iso, end_iso=effective_end
@@ -493,14 +492,8 @@ def handle_reschedule(identity: dict, action: str, data: str | None) -> dict:
     search_days = max(int(meeting.get("daysForward") or 7), 7)
 
     now = datetime.now()
-    if ext_ids := meeting.get("externalEventIds", {}):
-        calendar_client.remove_meeting_from_calendars(ext_ids)
-
-    # Reverse fairness for organizer + all participants who had accepted
-    accepted_pids = meeting.get("acceptedBy", [])
-    for uid in set([user_id] + list(accepted_pids)):
-        _reverse_personal_fairness(uid)
-
+    ext_ids = meeting.get("externalEventIds") or {}
+    charges = meeting.get("fairnessDeltas") or {}
     meeting.update({
         "status": "pending",
         "selectedSlotStart": None,
@@ -509,21 +502,20 @@ def handle_reschedule(identity: dict, action: str, data: str | None) -> dict:
         "dateRangeEnd": (now + timedelta(days=search_days)).isoformat(),
         "updatedAt": now.isoformat(),
         "externalEventIds": {},
+        "fairnessDeltas": {},
     })
     _meeting_repo.update_meta(request_id, meeting)
+    # Refund exactly what this meeting's booking charged (organizer + accepters).
+    _refund_fairness(charges)
+    if ext_ids:
+        calendar_client.remove_meeting_from_calendars(ext_ids)
     _meeting_repo.delete_slots(request_id)
 
     from src.handlers.api._scheduling import build_reschedule_payload, run_local_steps, dispatch_or_run_ai
     payload = build_reschedule_payload(meeting, user_id, request_id, search_days)
     run_local_steps(payload)
-
-    # AI scoring off the critical path (async in Lambda). If it ran inline
-    # (local / fallback) we merge its fields now; the async job writes them to
-    # META itself.
-    ai_fields = dispatch_or_run_ai(request_id, payload)
-    if ai_fields:
-        meeting.update(ai_fields)
-        _meeting_repo.update_meta(request_id, meeting)
+    # AI scoring off the critical path; it writes its fields to META itself.
+    dispatch_or_run_ai(request_id, payload)
 
     _meeting_repo.log_activity(request_id, "rescheduled", user_id, {"searchDays": search_days})
     return {"status": "success", "message": "Meeting rescheduled — new slots generated"}
@@ -721,15 +713,16 @@ def _safe_get_calendar(uid: str, slot_utc: datetime, duration_minutes: int) -> l
         return []
 
 
-def _apply_personal_fairness(uid: str, slot_utc: datetime, duration_minutes: int) -> None:
-    """Calculate and persist one participant's personal fairness update."""
+def _apply_personal_fairness(uid: str, slot_utc: datetime, duration_minutes: int) -> int | None:
+    """Calculate and persist one participant's personal fairness update.
+    Returns the balance delta applied, or None if nothing was written."""
     try:
         profile   = _user_repo.get_profile_raw(uid) or {}
         fairness  = _user_repo.get_fairness(uid)
         mtw = int(float(
             (fairness.meetingLoadMetrics or {}).get("meetings_this_week", 0)
         )) if fairness else 0
-        impact, breakdown = fairness_engine.personal_impact_for_participant(
+        impact, _ = fairness_engine.personal_impact_for_participant(
             slot_utc,
             get_tz_offset_hours(profile.get("timezone", "UTC")),
             profile.get("workingDays", [0, 1, 2, 3, 4]),
@@ -739,17 +732,41 @@ def _apply_personal_fairness(uid: str, slot_utc: datetime, duration_minutes: int
             _safe_get_calendar(uid, slot_utc, duration_minutes),
             duration_minutes,
         )
-        _user_repo.update_fairness_for_single(uid, impact, breakdown)
+        return _user_repo.update_fairness_for_single(uid, impact)
     except Exception as exc:
         logger.warning(f"[fairness_update] skipped for {uid}: {exc}")
+        return None
 
 
-def _reverse_personal_fairness(uid: str) -> None:
-    """Undo the last booking's fairness delta for one user."""
+def _save_and_charge(request_id: str, meeting: dict, uids: list) -> None:
+    """
+    Write the meeting, charging each of `uids` fairness for its booked time —
+    once per user per booking. The charges are recorded on the meeting
+    (`fairnessDeltas`) so a reschedule, reshuffle or cancel refunds exactly
+    them. If the versioned write loses a race (409) they are refunded at once.
+    """
+    charges = dict(meeting.get("fairnessDeltas") or {})
+    new: dict = {}
+    # Naive UTC: calendar events and the gap check are naive UTC too.
+    slot_utc = parse_naive_utc(meeting.get("selectedSlotStart") or "")
+    if slot_utc:
+        duration = int(meeting.get("durationMinutes", 60))
+        for uid in dict.fromkeys(uids):
+            if uid not in charges:
+                delta = _apply_personal_fairness(uid, slot_utc, duration)
+                if delta is not None:
+                    new[uid] = delta
+    meeting["fairnessDeltas"] = {**charges, **new}
     try:
-        _user_repo.reverse_fairness_for_single(uid)
-    except Exception as exc:
-        logger.warning(f"[fairness_reversal] skipped for {uid}: {exc}")
+        _meeting_repo.update_meta(request_id, meeting)
+    except HTTPException:
+        _refund_fairness(new)
+        raise
+
+
+def _refund_fairness(charges: dict) -> None:
+    for uid, delta in (charges or {}).items():
+        _user_repo.reverse_fairness_delta(uid, int(delta))
 
 
 def _compute_end_iso(start_iso: str, slot_data: dict | None, meeting: dict) -> str:
@@ -771,7 +788,9 @@ def _write_to_calendars(meeting: dict, start_iso: str, end_iso: str, request_id:
         )
         if result.get("event_ids"):
             meeting["externalEventIds"] = result["event_ids"]
-            _meeting_repo.update_meta(request_id, meeting)
+            meeting["version"] = _meeting_repo.set_fields(
+                request_id, {"externalEventIds": result["event_ids"]}
+            )
         return result
     except Exception:
         return {"event_ids": {}, "failed": []}

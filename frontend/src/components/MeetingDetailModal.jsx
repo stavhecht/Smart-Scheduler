@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { apiPost, apiScoreSlot } from '../apiClient';
+import { apiProxy, apiScoreSlot } from '../apiClient';
 import { useToast } from '../context/ToastContext.jsx';
 import { Ico, SecHead } from '../ui/Primitives.jsx';
 import SlotRow from '../ui/SlotRow.jsx';
@@ -71,9 +71,7 @@ export default function MeetingDetailModal({
   const doBook = async (slot) => {
     setBusy('book');
     try {
-      const result = await apiPost(
-        `/api/meetings/${meeting.requestId}/book/${encodeURIComponent(slot.startIso)}`,
-      );
+      const result = await apiProxy(`book:${meeting.requestId}:${slot.startIso}`);
       if (result?.calendarSyncWarning) toast(result.calendarSyncWarning, 'warning');
       else toast(result?.message || 'Time booked. Waiting on participants to accept.', 'success');
       if (result?.icsContent) setIcs(result.icsContent);
@@ -99,7 +97,7 @@ export default function MeetingDetailModal({
     setCustom(c => ({ ...c, scoring: true, scored: null }));
     try {
       const result = await apiScoreSlot(
-        custom.datetime, meeting.durationMinutes, meeting.participantUserIds || [],
+        new Date(custom.datetime).toISOString(), meeting.durationMinutes, meeting.participantUserIds || [],
       );
       setCustom(c => ({ ...c, scoring: false, scored: result }));
     } catch {
@@ -112,7 +110,7 @@ export default function MeetingDetailModal({
     if (!custom.scored) return;
     setBusy('custom');
     try {
-      const result = await apiPost(`/api/meetings/${meeting.requestId}/book_custom`, custom.scored);
+      const result = await apiProxy(`book_custom:${meeting.requestId}`, custom.scored);
       if (result?.calendarSyncWarning) toast(result.calendarSyncWarning, 'warning');
       else toast('Custom time booked. Waiting on participants to accept.', 'success');
       if (result?.icsContent) setIcs(result.icsContent);
@@ -128,7 +126,7 @@ export default function MeetingDetailModal({
   const doCancel = async () => {
     setBusy('cancel');
     try {
-      await apiPost(`/api/meetings/${meeting.requestId}/cancel`);
+      await apiProxy(`cancel:${meeting.requestId}`);
       toast('Meeting cancelled.', 'info');
       await onRefresh?.();
       onClose();
@@ -143,7 +141,7 @@ export default function MeetingDetailModal({
   const doReschedule = async () => {
     setBusy('reschedule');
     try {
-      await apiPost(`/api/meetings/${meeting.requestId}/reschedule`);
+      await apiProxy(`reschedule:${meeting.requestId}`);
       toast('Reset to pending. New times are being generated.', 'info');
       await onRefresh?.();
       setSel(0);

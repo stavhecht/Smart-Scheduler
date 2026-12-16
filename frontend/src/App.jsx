@@ -6,7 +6,7 @@ import '@aws-amplify/ui-react/styles.css';
 import './styles/app.css';
 
 import awsConfig from './aws-exports';
-import { apiGet, apiPost, apiParseMeetingNL, apiSetDemoMode } from './apiClient';
+import { apiProxy, apiParseMeetingNL, apiSetDemoMode } from './apiClient';
 import { useToast } from './context/ToastContext.jsx';
 import { Ico } from './ui/Primitives.jsx';
 import { initials, needsMyAction, awaitsMyPick } from './lib/meetings';
@@ -102,7 +102,7 @@ function AppContent({ theme, setTheme }) {
       if (oauthPending && !oauthPending.oauthError && !oauthProcessed.current) {
         oauthProcessed.current = true;
         try {
-          await apiPost('/api/calendar/callback', { ...oauthPending, redirect_origin: window.location.origin });
+          await apiProxy(`oauth_callback:${oauthPending.provider}`, { ...oauthPending, redirect_origin: window.location.origin });
           toast('Google Calendar connected.', 'success');
           navigate('/profile', { state: { initialTab: 'calendar' } });
         } catch (err) {
@@ -111,9 +111,9 @@ function AppContent({ theme, setTheme }) {
       }
 
       const [profileData, meetingsData, calStatus] = await Promise.all([
-        apiGet('/api/profile'),
-        apiGet('/api/meetings'),
-        apiGet('/api/calendar/status').catch(() => null),
+        apiProxy('profile'),
+        apiProxy('meetings'),
+        apiProxy('calendar_status').catch(() => null),
       ]);
       setProfile(profileData);
       setMeetings(Array.isArray(meetingsData) ? meetingsData : (meetingsData?.meetings ?? []));
@@ -137,9 +137,9 @@ function AppContent({ theme, setTheme }) {
   /** Reload profile, meetings and calendar status together. */
   const refreshAll = () =>
     Promise.all([
-      apiGet('/api/profile'),
-      apiGet('/api/meetings'),
-      apiGet('/api/calendar/status').catch(() => null),
+      apiProxy('profile'),
+      apiProxy('meetings'),
+      apiProxy('calendar_status').catch(() => null),
     ])
       .then(([profileData, meetingsData, calStatus]) => {
         setProfile(profileData);
@@ -150,7 +150,7 @@ function AppContent({ theme, setTheme }) {
       .catch(err => console.error('Refresh failed', err));
 
   const refreshMeetings = () =>
-    apiGet('/api/meetings')
+    apiProxy('meetings')
       .then(data => {
         setMeetings(Array.isArray(data) ? data : (data?.meetings ?? []));
         setLastRefreshed(new Date());
@@ -159,7 +159,7 @@ function AppContent({ theme, setTheme }) {
 
   /* Fairness moves when anyone books or cancels, so the meter needs its own tick. */
   const refreshProfile = () =>
-    apiGet('/api/profile')
+    apiProxy('profile')
       .then(setProfile)
       .catch(() => {}); // silent during background polling
 
@@ -173,7 +173,7 @@ function AppContent({ theme, setTheme }) {
     const tick = async () => {
       tries += 1;
       try {
-        const data = await apiGet('/api/meetings');
+        const data = await apiProxy('meetings');
         const list = Array.isArray(data) ? data : (data?.meetings ?? []);
         setMeetings(list);
         setLastRefreshed(new Date());
@@ -208,14 +208,14 @@ function AppContent({ theme, setTheme }) {
   /* Directory, loaded once — powers People, the palette and participant pickers. */
   useEffect(() => {
     if (!profile || users.length > 0) return;
-    apiGet('/api/users').then(data => setUsers(Array.isArray(data) ? data : [])).catch(() => {});
+    apiProxy('list_users').then(data => setUsers(Array.isArray(data) ? data : [])).catch(() => {});
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profile?.id]);
 
   /* Refresh meetings when the calendar route becomes active. */
   useEffect(() => {
     if (location.pathname === '/calendar' && profile) {
-      apiGet('/api/meetings')
+      apiProxy('meetings')
         .then(data => setMeetings(Array.isArray(data) ? data : (data?.meetings ?? [])))
         .catch(err => console.error('Calendar refresh failed', err));
     }
@@ -238,7 +238,7 @@ function AppContent({ theme, setTheme }) {
 
   const handleCalendarConnect = async (provider) => {
     try {
-      const result = await apiGet(`/api/calendar/oauth_url?provider=${provider}`);
+      const result = await apiProxy(`oauth_url:${provider}`, { redirect_origin: window.location.origin });
       if (result?.url) window.location.href = result.url;
     } catch (err) {
       if (err.message?.toLowerCase().includes('not configured')) {
@@ -251,8 +251,8 @@ function AppContent({ theme, setTheme }) {
 
   const handleCalendarDisconnect = async (provider) => {
     try {
-      await apiPost('/api/calendar/disconnect', { provider });
-      const updated = await apiGet('/api/calendar/status').catch(() => null);
+      await apiProxy(`calendar_disconnect:${provider}`);
+      const updated = await apiProxy('calendar_status').catch(() => null);
       if (updated) setCalendarStatus(updated);
       toast('Calendar disconnected.', 'info');
     } catch {
@@ -263,8 +263,8 @@ function AppContent({ theme, setTheme }) {
   const handleDemoModeChange = async (enabled) => {
     await apiSetDemoMode(enabled);
     const [status, directory] = await Promise.all([
-      apiGet('/api/calendar/status').catch(() => null),
-      apiGet('/api/users').catch(() => null),
+      apiProxy('calendar_status').catch(() => null),
+      apiProxy('list_users').catch(() => null),
     ]);
     if (status) setCalendarStatus(status);
     if (Array.isArray(directory)) setUsers(directory);
@@ -321,7 +321,7 @@ function AppContent({ theme, setTheme }) {
     });
     setActiveView('meetings');
     try {
-      const meeting = await apiPost('/api/meetings/create', payload);
+      const meeting = await apiProxy('create_meeting', payload);
       await refreshAll();
       toast(`Times are ready for “${payload.title}”. Pick one to book it.`, 'success');
       pollMeetingForAi(meeting?.requestId);
@@ -335,7 +335,7 @@ function AppContent({ theme, setTheme }) {
   const handleParticipantClick = async (userId) => {
     if (!userId || userId === profile?.id) { setActiveView('profile'); return; }
     try {
-      setTargetProfile(await apiGet(`/api/profile/${userId}`));
+      setTargetProfile(await apiProxy(`get_public_profile:${userId}`));
     } catch {
       toast('Could not load that profile.', 'error');
     }
@@ -343,7 +343,7 @@ function AppContent({ theme, setTheme }) {
 
   const handleAccept = async (requestId) => {
     try {
-      await apiPost(`/api/meetings/${requestId}/accept`, {});
+      await apiProxy(`accept:${requestId}`);
       toast('Meeting accepted.', 'success');
       await refreshAll();
     } catch (err) {
@@ -606,7 +606,7 @@ function AppContent({ theme, setTheme }) {
         <DeclineWizard
           meeting={meetings.find(m => m.requestId === declineWizardId)}
           onSubmit={async (reason, comment) => {
-            const result = await apiPost(`/api/meetings/${declineWizardId}/decline`, { reason, comment });
+            const result = await apiProxy(`decline:${declineWizardId}`, { reason, comment });
             await refreshAll();
             return result;
           }}

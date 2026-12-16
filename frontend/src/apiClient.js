@@ -7,10 +7,10 @@
  * All calls POST to /api/proxy with `Authorization: Bearer <accessToken>` and
  * a JSON body { action, data }. The browser preflights this (non-simple
  * request); the no-auth `OPTIONS /{proxy+}` route on the HTTP API answers the
- * preflight with 2xx + CORS headers, bypassing the Cognito JWT authorizer that
- * sits on `ANY /{proxy+}` and would otherwise 401 the OPTIONS. The backend
- * validates the Cognito *access* token via cognito-idp:GetUser (no IAM needed)
- * and dispatches on the `action` field.
+ * preflight with 2xx + CORS headers. The backend validates the Cognito
+ * *access* token via cognito-idp:GetUser (no IAM needed) and dispatches on the
+ * `action` field. Call `apiProxy(action, data)` directly; the action strings
+ * are listed in backend/api/src/handlers/api/dispatcher.py.
  *
  * (Historical note: calls previously tunnelled through GET /health with the
  * token + payload in the query string to dodge the preflight entirely. That
@@ -45,7 +45,7 @@ async function getAccessToken(forceRefresh = false) {
  * On a 401, automatically retries once with a force-refreshed token in case
  * the access token had just expired.
  */
-async function apiProxy(action, data = null, _isRetry = false) {
+export async function apiProxy(action, data = null, _isRetry = false) {
     const token = await getAccessToken(_isRetry);
     if (!token) throw new Error('Not authenticated');
 
@@ -76,87 +76,6 @@ async function apiProxy(action, data = null, _isRetry = false) {
 }
 
 /* ── Public API ─────────────────────────────────────────────────────────── */
-
-export async function apiGet(path) {
-    if (path === '/api/profile') return apiProxy('profile');
-    if (path === '/api/meetings') return apiProxy('meetings');
-    if (path === '/api/calendar/status') return apiProxy('calendar_status');
-
-    // /api/calendar/events?timeMin=...&timeMax=...
-    const calEventsMatch = path.match(/^\/api\/calendar\/events\?(.+)$/);
-    if (calEventsMatch) {
-        const p = new URLSearchParams(calEventsMatch[1]);
-        return apiProxy('calendar_events', { timeMin: p.get('timeMin'), timeMax: p.get('timeMax') });
-    }
-
-    // /api/meetings/<id>/log
-    const logMatch = path.match(/^\/api\/meetings\/([^/]+)\/log$/);
-    if (logMatch) return apiProxy(`meeting_log:${logMatch[1]}`);
-
-    // /api/calendar/oauth_url?provider=<provider>
-    const oauthUrlMatch = path.match(/^\/api\/calendar\/oauth_url\?provider=(.+)$/);
-    if (oauthUrlMatch) return apiProxy(`oauth_url:${oauthUrlMatch[1]}`, { redirect_origin: window.location.origin });
-
-    if (path === '/api/profile/stats') return apiProxy('profile_stats');
-
-    if (path === '/api/users') return apiProxy('list_users');
-
-    // /api/users/<userId>/shared_meetings
-    const sharedMatch = path.match(/^\/api\/users\/([^/]+)\/shared_meetings$/);
-    if (sharedMatch) return apiProxy(`shared_meetings:${sharedMatch[1]}`);
-
-    // /api/profile/<userId>
-    const publicProfileMatch = path.match(/^\/api\/profile\/([^/]+)$/);
-    if (publicProfileMatch) return apiProxy(`get_public_profile:${publicProfileMatch[1]}`);
-
-    return apiProxy(path);
-}
-
-export async function apiPost(path, body) {
-    if (path === '/api/meetings/create') return apiProxy('create_meeting', body);
-
-    // /api/meetings/<id>/accept
-    const acceptMatch = path.match(/^\/api\/meetings\/([^/]+)\/accept$/);
-    if (acceptMatch) return apiProxy(`accept:${acceptMatch[1]}`);
-
-    // /api/meetings/<id>/book/<slot>  (slot may be URL-encoded)
-    const bookMatch = path.match(/^\/api\/meetings\/([^/]+)\/book\/(.+)$/);
-    if (bookMatch) return apiProxy(`book:${bookMatch[1]}:${decodeURIComponent(bookMatch[2])}`);
-
-    // /api/meetings/<id>/decline
-    const declineMatch = path.match(/^\/api\/meetings\/([^/]+)\/decline$/);
-    if (declineMatch) return apiProxy(`decline:${declineMatch[1]}`, body);
-
-    // /api/meetings/<id>/cancel
-    const cancelMatch = path.match(/^\/api\/meetings\/([^/]+)\/cancel$/);
-    if (cancelMatch) return apiProxy(`cancel:${cancelMatch[1]}`);
-
-    // /api/meetings/<id>/edit
-    const editMatch = path.match(/^\/api\/meetings\/([^/]+)\/edit$/);
-    if (editMatch) return apiProxy(`edit:${editMatch[1]}`, body);
-
-    // /api/meetings/<id>/reschedule
-    const rescheduleMatch = path.match(/^\/api\/meetings\/([^/]+)\/reschedule$/);
-    if (rescheduleMatch) return apiProxy(`reschedule:${rescheduleMatch[1]}`);
-
-    // /api/calendar/callback — OAuth authorization code exchange
-    if (path === '/api/calendar/callback') return apiProxy(`oauth_callback:${body.provider}`, body);
-
-    // /api/calendar/disconnect
-    if (path === '/api/calendar/disconnect') return apiProxy(`calendar_disconnect:${body.provider}`);
-
-    // /api/meetings/<id>/book_custom
-    const bookCustomMatch = path.match(/^\/api\/meetings\/([^/]+)\/book_custom$/);
-    if (bookCustomMatch) return apiProxy(`book_custom:${bookCustomMatch[1]}`, body);
-
-    // /api/profile/fairness/reset
-    if (path === '/api/profile/fairness/reset') return apiProxy('reset_fairness');
-
-    // /api/profile/update
-    if (path === '/api/profile/update') return apiProxy('update_profile', body);
-
-    return apiProxy(path, body);
-}
 
 /** Score a manually selected time slot for fairness (no side effects). */
 export async function apiScoreSlot(startIso, durationMinutes, participantIds = []) {

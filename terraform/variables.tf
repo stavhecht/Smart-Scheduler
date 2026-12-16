@@ -11,10 +11,6 @@ variable "table_name" {
 }
 
 
-locals {
-  lab_role_arn = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/LabRole"
-}
-
 variable "google_client_id" {
   type    = string
   default = "590649260340-qansuooma76qck2774fbsl45opj9qetv.apps.googleusercontent.com"
@@ -26,7 +22,7 @@ variable "google_client_secret" {
   default = ""
 }
 
-variable "openai_api_key" {
+variable "gemini_api_key" {
   type      = string
   sensitive = true
   default   = ""
@@ -34,5 +30,5 @@ variable "openai_api_key" {
 variable "frontend_url" {
   description = "Amplify frontend URL (used for CORS and Lambda FRONTEND_URL env var)"
   type        = string
-  default     = "https://main.d1kvqquw7vi9a3.amplifyapp.com"
+  default     = "https://main.d36c9fiornokr6.amplifyapp.com"
 }
