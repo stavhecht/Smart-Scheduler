@@ -92,6 +92,7 @@ export default function CalendarView({
         .then(r => { lastChangeToken.current = r?.changeToken ?? null; })
         .catch(() => {});
       const id = setInterval(async () => {
+        if (document.hidden) return; // the visibilitychange handler refetches on return
         try {
           const { changeToken } = await apiCheckCalendarSync();
           if (changeToken !== lastChangeToken.current) {
@@ -99,7 +100,7 @@ export default function CalendarView({
             fetchExternal(offsetRef.current);
           }
         } catch { /* transient — next tick retries */ }
-      }, 10_000);
+      }, 60_000);
       return () => clearInterval(id);
     }
 

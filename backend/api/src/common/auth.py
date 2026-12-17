@@ -26,7 +26,7 @@ _token_cache: dict = {}  # access_token -> (expires_at_epoch, identity)
 def _get_cognito():
     global _cognito_client
     if _cognito_client is None:
-        _cognito_client = boto3.client("cognito-idp", region_name="us-east-1")
+        _cognito_client = boto3.client("cognito-idp")
     return _cognito_client
 
 
