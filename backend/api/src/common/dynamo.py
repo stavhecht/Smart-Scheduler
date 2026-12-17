@@ -23,7 +23,7 @@ def _to_dynamo(value: Any) -> Any:
 class DynamoClient:
     def __init__(self) -> None:
         name = os.environ.get("TABLE_NAME", "SmartScheduler_V1")
-        self.table = boto3.resource("dynamodb", region_name="us-east-1").Table(name)
+        self.table = boto3.resource("dynamodb").Table(name)
 
     def put(self, pk: str, sk: str, data: dict, **kwargs) -> None:
         item = _to_dynamo({**data, "PK": pk, "SK": sk})
