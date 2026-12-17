@@ -30,5 +30,5 @@ variable "gemini_api_key" {
 variable "frontend_url" {
   description = "Amplify frontend URL (used for CORS and Lambda FRONTEND_URL env var)"
   type        = string
-  default     = "https://main.d36c9fiornokr6.amplifyapp.com"
+  default     = "https://smart-scheduler-y1b64r.amplify.app"
 }
