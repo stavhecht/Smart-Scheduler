@@ -34,65 +34,57 @@ terraform apply
 # IAM roles (iam.tf) are created by Terraform
 ```
 
-**Deploying into a new AWS account** (any account ID not in the current state):
+**AWS login (new AWS experience, Builder ID).** The app lives in account
+`339708213706`, region **`eu-north-1`**. `us-east-1` is denied by a service control
+policy for the app's services.
+
 ```bash
-# 1. Configure credentials (aws configure / SSO), then confirm the account.
-#    The identity needs rights to create IAM roles.
-aws sts get-caller-identity
-
-# 2. reserved_concurrent_executions = 8 in lambda.tf needs an account
-#    concurrency quota of >= 18 (AWS keeps 10 unreserved). New accounts often
-#    have 10 — check, and drop that line if ConcurrentExecutions < 18:
-aws lambda get-account-settings --query AccountLimit.ConcurrentExecutions
-
-# 3. Archive the old state — it references the old account and cannot be reused:
-mv terraform/terraform.tfstate{,.backup} <somewhere outside terraform/>
-
-# 4. python build_lambda.py && cd terraform && terraform init && terraform apply
-# 5. Copy the new cognito_user_pool_id / cognito_client_id into
-#    frontend/src/aws-exports.js, and api_endpoint_url into frontend/.env.local
-#    + root .env AWS_ACCOUNT_ID.
-# 6. Create the Amplify app, deploy the frontend, then set frontend_url in
-#    terraform.tfvars to the new main.<appId>.amplifyapp.com URL and re-apply
-#    so API Gateway CORS and the Lambda FRONTEND_URL match.
-# 7. Add the new Amplify URL + API Gateway callback to the Google OAuth client.
+aws login --profile personal        # sessions expire; run again when they do
+# Terraform may not read `aws login` credentials directly:
+eval "$(aws configure export-credentials --profile personal --format env)"
 ```
+
+Live: API `https://ocvrbooa1b.execute-api.eu-north-1.amazonaws.com`,
+site https://smart-scheduler-y1b64r.amplify.app.
 
 **Quick Lambda deploy (no Terraform):**
 ```bash
 python build_lambda.py
 aws lambda update-function-code --function-name smart_scheduler_api \
-  --zip-file "fileb://terraform/api_deployment.zip" --region us-east-1
+  --zip-file "fileb://terraform/api_deployment.zip" --region eu-north-1 --profile personal
 ```
 
-**Frontend deploy to Amplify (Git-connected — auto-builds on push):**
+**Deploying into another AWS account** (any account ID not in the current state):
+1. Confirm the account with `aws sts get-caller-identity`; it needs rights to create IAM roles.
+2. Move `terraform/terraform.tfstate` and `.backup` somewhere outside `terraform/` —
+   state from another account cannot be reused.
+3. `reserved_concurrent_executions` was removed from `lambda.tf` because this account's
+   concurrency quota is 10.
+4. `python build_lambda.py && cd terraform && terraform init && terraform apply`
+5. Copy the new pool/client IDs into `frontend/src/aws-exports.js`, the API URL into
+   `frontend/.env.local` and the Amplify `VITE_API_URL` variable, and
+   `AWS_REGION` / `AWS_ACCOUNT_ID` into the root `.env`.
+6. Set `frontend_url` (terraform.tfvars + variables.tf) to the new site URL and re-apply,
+   then add that URL (with trailing slash) to the Google OAuth redirect URIs.
 
-App `d36c9fiornokr6` is connected to `github.com/stavhecht/Smart-Scheduler`, branch
-`main`, with auto-build on. Pushing to `main` deploys to
-https://main.d36c9fiornokr6.amplifyapp.com — no manual zip step.
+**Frontend deploy (Amplify Gen 3, Git-connected):**
+
+App `smart-scheduler` is connected to `github.com/stavhecht/Smart-Scheduler`, root
+directory `frontend`. Pushing to `main` deploys production; pushing another branch
+deploys the public preview environment.
+
+It is managed with `aws amplifygen3` (AWS CLI 2.44.2 works), not `aws amplify`:
 
 ```bash
-# Force a rebuild without pushing (e.g. after changing an env var):
-aws amplify start-job --app-id d36c9fiornokr6 --branch-name main \
-  --job-type RELEASE --region us-east-1
+aws login --profile amplify
+aws amplifygen3 deployment list --app smart-scheduler --env production --region eu-north-1 --profile amplify
+aws amplifygen3 logs get --log-type deployment --app smart-scheduler --env production --region eu-north-1 --profile amplify
 ```
 
-Two settings the app needs that are easy to lose when recreating it:
-
-- **`VITE_API_URL` must be set as an Amplify env var.** The build runs in Amplify CI
-  where `frontend/.env.local` does not exist (it is gitignored), and
-  `apiClient.js` silently falls back to `http://localhost:8000` — the build succeeds
-  and ships a frontend that cannot reach the backend.
-- **A SPA rewrite rule is required.** `frontend/public/_redirects` is Netlify syntax
-  and Amplify ignores it; Amplify's stock `/<*> → /index.html (404-200)` rule is also
-  not enough, because S3 301-redirects `/profile` to `/profile/` before the 404 rule
-  can fire. Use the regex rule instead:
-  `</^[^.]+$|\.(?!(css|gif|ico|jpg|js|png|txt|svg|woff|woff2|ttf|map|json)$)([^.]+$)/>`
-  → `/index.html` with status `200`.
-
-After recreating the Amplify app, the new `main.<appId>.amplifyapp.com` URL must go
-into `frontend_url` (terraform.tfvars + variables.tf) and be re-applied, or API
-Gateway CORS and the Lambda's `FRONTEND_URL` still point at the old, dead domain.
+- **`VITE_API_URL` must be set on the app.** `frontend/.env.local` is gitignored, and
+  `apiClient.js` silently falls back to `http://localhost:8000`.
+- **`amplify.jsonc` must be at the repository root.** Its `spa_fallback` stops client
+  routes returning 404 on refresh; GitHub deploys ignored it in `frontend/`.
 
 ## Architecture
 
@@ -315,7 +307,7 @@ When `ENVIRONMENT=development`, `main.py` auto-loads `Smart-Scheduler/.env` (thr
 
 ```
 TABLE_NAME=SmartScheduler_V1
-AWS_DEFAULT_REGION=us-east-1
+AWS_DEFAULT_REGION=eu-north-1
 AWS_ACCESS_KEY_ID=...
 AWS_SECRET_ACCESS_KEY=...
 AWS_SESSION_TOKEN=...   # only if using temporary credentials (SSO / assumed role)
