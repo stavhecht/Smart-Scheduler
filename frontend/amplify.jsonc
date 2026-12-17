@@ -1,0 +1,5 @@
+{
+  "name": "smart-scheduler",
+  // Serve index.html for client-side routes, so refreshing /profile doesn't 404.
+  "spa_fallback": "/index.html"
+}
